@@ -537,6 +537,12 @@ function cleanSongLine(line) {
   clean = clean.replace(/【[^】]*】/g, m => m);                                   // keep 【】 markers untouched here
   clean = clean.replace(/《([^》]+)》/g, '$1');                                    // strip 《》
   clean = clean.replace(/^(播放|列表|歌单)?[:：]?\s*\d+\s*[\.、::]\s*/, '');
+  // 残留的成对标点（杂项标注移除后留下的空壳），如 "( )" "[]" "｜"
+  clean = clean.replace(/[（(]\s*[）)]/g, '').replace(/[\[【]\s*[\]】]/g, '');
+  clean = clean.replace(/[｜|]{2,}/g, '');
+  // 首尾残留的杂项词（LYRIC VIDEO / Full Audio 等被删后剩下的孤立片段）
+  clean = clean.replace(/^\s*(LYRIC|LIVE|VIDEO|AUDIO|HQ|MV|高清|无损)\s*[｜|:：-]*\s*/i, '');
+  clean = clean.replace(/\s*[｜|:：-]*\s*(LYRIC|LIVE|VIDEO|AUDIO|HQ|MV|高清|无损)\s*$/i, '');
   clean = clean.replace(/[-\s]+$/, '');
   clean = clean.replace(/^[-\s]+/, '');
   return clean.trim();
@@ -574,13 +580,30 @@ const PROXIES = [
 ];
 
 async function fetchTextAuto(url) {
-  // 部分站点(如 y.qq.com)对无 UA 请求返回空壳页，统一附带浏览器 UA
-  const H = { 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36' };
-  try {
-    const res = await fetch(url, { signal: AbortSignal.timeout(12000), credentials: 'omit', headers: H });
-    if (res.ok) { const t = await res.text(); if (t && t.length > 200) return t; }
-  } catch {}
+  // file:// 打开时无 origin，禁止发送自定义头（User-Agent 属 forbidden header，且会触发跨域预检）
+  // 统一走代理；在 https 站点下则直连，尽量拿全页面
+  const isFile = location.protocol === 'file:';
+  if (!isFile) {
+    try {
+      const res = await fetch(url, { credentials: 'omit', signal: AbortSignal.timeout(12000) });
+      if (res.ok) { const t = await res.text(); if (t && t.length > 200) return t; }
+      throw new Error('直连失败 HTTP ' + res.status);
+    } catch (e) {
+      const netErr = /Failed to fetch|NetworkError|ERR_/i.test(String(e && e.message));
+      if (!netErr) throw new Error('fetchTextAuto 直连异常: ' + (e && e.message || e));
+    }
+  }
   return fetchViaProxy(url);
+}
+
+// 部分平台校验 Referer/Origin（实测 QQ音乐 c.y.qq.com 缺 Referer 时返回 {"msg":"invalid referer"}）
+// 浏览器端发自定义 Referer/Origin 同属 forbidden header，仅在非 file:// 的 https 环境下附加
+async function fetchJsonWithRef(url, ref) {
+  if (location.protocol === 'file:') return fetchViaProxy(url);
+  const headers = ref ? { 'Referer': ref, 'Origin': ref.replace(/\/$/, '') } : {};
+  const res = await fetch(url, { credentials: 'omit', headers, signal: AbortSignal.timeout(15000) });
+  if (!res.ok) throw new Error('HTTP ' + res.status);
+  return res.json();
 }
 
 function fid0(u){ return u.searchParams.get('fid') || u.searchParams.get('media_id'); }
@@ -617,43 +640,64 @@ function parseBiliUrl(input) {
 }
 
 async function fetchViaProxy(url) {
-  let lastErr = null;
-  for (const mk of PROXIES) {
+  const reasons = [];
+  for (let i = 0; i < PROXIES.length; i++) {
     try {
-      const res = await fetch(mk(url), { signal: AbortSignal.timeout(15000) });
+      const res = await fetch(PROXIES[i](url), { mode: 'cors', signal: AbortSignal.timeout(15000) });
       if (!res.ok) throw new Error('HTTP ' + res.status);
       const text = await res.text();
       if (text && text.length > 2) return text;
       throw new Error('空响应');
-    } catch (e) { lastErr = e; }
+    } catch (e) {
+      const msg = (e && e.message) || String(e);
+      if (i === PROXIES.length - 1) reasons.push('最后一个通道 ' + msg);
+      else reasons.push('通道' + (i + 1) + ': ' + msg);
+    }
   }
-  throw lastErr || new Error('所有网络通道均失败');
+  // 带上每通道的真实失败原因，避免只剩一句 "Failed to fetch"
+  throw new Error('所有网络通道均失败（' + reasons.join(' | ') + '）。' +
+    (location.protocol === 'file:'
+      ? '当前为 file:// 本地打开，浏览器会拦截跨域请求，请改用「浏览器控制台脚本」模式，或在 https 站点下部署本页。'
+      : ''));
 }
 
 async function fetchJsonDirect(url) {
-  const res = await fetch(url, { credentials: 'include', signal: AbortSignal.timeout(15000) });
-  if (!res.ok) throw new Error('HTTP ' + res.status);
-  return res.json();
+  try {
+    const res = await fetch(url, { credentials: 'include', signal: AbortSignal.timeout(15000) });
+    if (!res.ok) throw new Error('direct HTTP ' + res.status);
+    return res.json();
+  } catch (e) {
+    // file:// 下 fetch 必然抛 TypeError，这里区分「网络不通」与「真接口错误」
+    if (!/Failed to fetch|NetworkError|ERR_/i.test(String(e && e.message))) throw e;
+    const err = new Error('DIRECT_NET_FAIL');
+    err.cause = e;
+    throw err;
+  }
 }
 
 async function fetchJsonAuto(apiUrl) {
-  // 优先直连（本页面与 B 站同属 https 时带 cookie 可用），失败则走 CORS 代理
+  // 优先直连（本页面与 B 站同属 https 时带 cookie 可用），失败再走 CORS 代理
+  let j = null, netFail = false;
   try {
-    const j = await fetchJsonDirect(apiUrl);
-    if (j && j.code === 0) return j;
-    if (j && j.code === -101) throw new Error('账号未登录或需要隐私权限 (code -101)');
-    if (j && j.code !== 0) throw new Error((j.message || 'API错误 code=' + j.code));
+    j = await fetchJsonDirect(apiUrl);
   } catch (e) {
-    if (String(e.message).indexOf('-101') >= 0) throw e;
+    if (e.message === 'DIRECT_NET_FAIL') netFail = true;
+    else throw new Error('B站接口异常: ' + e.message);
+  }
+  if (!netFail && j) {
+    if (j.code === 0) return j;
+    if (j.code === -101) throw new Error('账号未登录或需要隐私权限 (code -101)');
+    // 直连拿到了真实业务错误码，不再盲目fallback到必死代理——原样抛出，保住真实原因
+    throw new Error((j.message || 'API错误') + ' (code=' + j.code + ')');
   }
   const text = await fetchViaProxy(apiUrl);
-  let j;
-  try { j = JSON.parse(text); } catch { throw new Error('代理返回内容无法解析（可能被风控拦截），可尝试下载TXT模式'); }
-  if (j.code !== 0) {
-    if (j.code === -101) throw new Error('该歌单为私密内容，需切换到「浏览器控制台脚本」模式在已登录页面运行');
-    throw new Error(j.message || ('API错误 code=' + j.code));
+  let pj;
+  try { pj = JSON.parse(text); } catch { throw new Error('代理返回内容无法解析（可能被风控拦截），可尝试下载TXT模式'); }
+  if (pj.code !== 0) {
+    if (pj.code === -101) throw new Error('该歌单为私密内容，需切换到「浏览器控制台脚本」模式在已登录页面运行');
+    throw new Error(pj.message || ('API错误 code=' + pj.code));
   }
-  return j;
+  return pj;
 }
 
 const SHORT_HOST_RE = /^(b23\.tv|url\.cn|t\.cn|u\.163\.com|c\.y.qq\.com|d\.music\.163\.com|music\.163\.com|y\.qq\.com|qishui\.music|www\.qishui\.music|kugou\.com|www\.kugou\.com|kuwo\.cn|www\.kuwo\.cn|m\.guoshance|miguvideo?\.com|aifantv)/i;
@@ -800,6 +844,13 @@ function extractFirstUrl(text) {
 }
 
 // ---- 网易云音乐 ----
+// 实测（2026-11-28，歌单 id=7519761600）：
+//   /api/playlist/detail        → code 20001（已废弃，旧代码用的就是这个，必然失败）
+//   /api/v3/playlist/detail     → code 200，但 tracks 只返回 6 条（限流），trackCount=160
+//   /api/v3/song/detail?c=[..]  → code 200，200 首一次请求全量返回（GET 比 POST 稳，POST 会被拦）
+// 所以策略：v3 拿 trackIds → GET song/detail 批量补捞 → 分片 200 首/次
+const NE_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36';
+
 async function fetchNeteasePlaylist(inputUrl) {
   let id = null;
   const hashId = inputUrl.match(/[?&#]id=(\d+)/i) || inputUrl.match(/playlist\/(\d+)/i);
@@ -811,32 +862,49 @@ async function fetchNeteasePlaylist(inputUrl) {
     if (h) id = h[1];
   }
   if (!id) throw new Error('未能从链接中提取网易云歌单ID（应包含 playlist/xxxxx 或 ?id=xxxxx）');
-  const api = 'https://music.163.com/api/playlist/detail?id=' + encodeURIComponent(id) + '&n=1000';
-  const text = await fetchTextAuto(api);
+
+  // ① v3 拿歌单元信息 + 完整 trackIds（旧代码的 /api/playlist/detail 已返回 20001）
+  const detailApi = 'https://music.163.com/api/v3/playlist/detail?id=' + encodeURIComponent(id) + '&n=1000';
+  const text = await fetchTextAuto(detailApi);
   let j; try { j = JSON.parse(text); } catch { throw new Error('网易云接口返回非JSON（可能触发风控），可稍后重试或用TXT导入'); }
   const pl = j.result || j.playlist;
-  if (!pl || !(pl.trackIds || pl.tracks)) throw new Error('网易云歌单不存在、为私密歌单或已被删除 (code=' + (j.code||'?') + ')');
-  const name = pl.name || ('网易云歌单' + id);
-  let tracks = pl.tracks || [];
-  // 老接口只返回 trackIds 时，二次批量拉取
-  if (!tracks.length && Array.isArray(pl.trackIds)) {
-    const ids = pl.trackIds.slice(0, 1000).map(t => t.id);
-    const body = 'ids=' + JSON.stringify(ids) + '&c={}&brpmformat=999000';
-    let res;
-    try {
-      res = await fetch('https://music.163.com/api/v3/song/detail', {
-        method: 'POST', headers: { 'Content-Type': 'application/x-www-form-urlencoded' }, body, credentials: 'omit',
-      });
-    } catch { res = null; }
-    if (res && res.ok) {
-      const jj = await res.json();
-      tracks = (jj.songs || []).map(s => ({ id: s.id, name: s.name, ar: s.ar || s.artists || [] }));
-    } else {
-      const text2 = await fetchViaProxy('https://music.163.com/api/v3/song/detail?c=' + encodeURIComponent(JSON.stringify(ids.map(i => ({ id: i })))).replace(/%20/g, '+'));
-      const jj = JSON.parse(text2);
-      tracks = (jj.songs || []).map(s => ({ id: s.id, name: s.name, ar: s.ar || s.artists || [] }));
-    }
+  if (!pl || !(pl.trackIds || pl.tracks)) {
+    throw new Error('网易云歌单不存在、为私密歌单或已被删除 (code=' + (j.code || '?') + ')');
   }
+  const name = pl.name || ('网易云歌单' + id);
+  const ids = Array.isArray(pl.trackIds) ? pl.trackIds.map(t => t.id) : (pl.tracks || []).map(t => t.id);
+
+  // ② tracks 不足时，用 trackIds 经 /api/v3/song/detail 批量补捞；200 首/片
+  let tracks = pl.tracks || [];
+  if (tracks.length < ids.length && ids.length) {
+    const byId = new Map();
+    tracks.forEach(t => byId.set(t.id, t));
+    const CHUNK = 200;
+    for (let i = 0; i < ids.length; i += CHUNK) {
+      const slice = ids.slice(i, i + CHUNK).filter(x => !byId.has(x)).map(x => ({ id: x }));
+      if (!slice.length) continue;
+      const c = encodeURIComponent(JSON.stringify(slice)).replace(/%20/g, '+');
+      const sdUrl = 'https://music.163.com/api/v3/song/detail?c=' + c;
+      try {
+        // 网易云成功码是 200 而非 B 站的 0，不能复用 fetchJsonAuto
+        let sd = null;
+        try {
+          const r = await fetch(sdUrl, { credentials: 'omit', signal: AbortSignal.timeout(15000) });
+          if (r.ok) sd = JSON.parse(await r.text());
+        } catch { /* 直连失败走代理 */ }
+        if (!sd) {
+          const t = await fetchViaProxy(sdUrl);
+          sd = JSON.parse(t);
+        }
+        if (sd && Array.isArray(sd.songs)) sd.songs.forEach(s => byId.set(s.id, s));
+      } catch (e) {
+        // 单片失败不阻断整单，继续捞后续分片（搜索结果会少几首，用户可在步骤2编辑）
+        if (i === 0 && byId.size === 0) throw new Error('网易云歌曲详情获取失败: ' + e.message);
+      }
+    }
+    tracks = ids.map(x => byId.get(x)).filter(Boolean);
+  }
+  if (!tracks.length) throw new Error('网易云歌单解析结果为空 (id=' + id + ')');
   const items = [];
   for (const t of tracks) {
     const title = (t.name || '').trim();
@@ -878,10 +946,15 @@ async function fetchQQMusicPlaylist(inputUrl) {
   const api = 'https://c.y.qq.com/qzone/fcg-bin/fcg_ucc_getcdinfo_byids_cp.fcg?type=1&json=1&utf8=1&onlysong=0&disstid=' +
     encodeURIComponent(mid) + '&format=json&g_tk=5381&loginUin=0&hostUin=0&notice=0&platform=yqq&needNewCode=0';
   let name = 'QQ音乐歌单' + mid, items = [];
+  let apiErr = null;
   try {
-    const text = await fetchTextAuto(api);
-    const j = JSON.parse(text);
-    const dl = j.cdlist || [];
+    // 实测：缺 Referer 时返回 {"code":0,"subcode":1,"msg":"invalid referer"}
+    let j = await fetchJsonWithRef(api, 'https://y.qq.com/');
+    if (j && j.msg === 'invalid referer') {
+      // 直连带不上 Referer（file:// 场景）→ 退回通用通道
+      j = JSON.parse(await fetchViaProxy(api));
+    }
+    const dl = (j && j.cdlist) || [];
     if (dl.length && dl[0].tracklist) {
       const d0 = dl[0];
       name = d0.dissname || name;
@@ -892,12 +965,13 @@ async function fetchQQMusicPlaylist(inputUrl) {
         items.push({ title, author, bvid: '', aid: 0 });
       }
     }
-  } catch {}
+  } catch (e) { apiErr = e; }
   if (!items.length) {
     // 接口失败/风控 → 页面SSR兜底
     try { items = await fetchQQMusicViaPageHtml(mid); } catch {}
   }
-  if (!items.length) throw new Error('QQ音乐歌单不存在、为私密歌单，或平台风控无法抓取（可稍后重试或用TXT导入）');
+  if (!items.length) throw new Error('QQ音乐歌单不存在、为私密歌单，或平台风控无法抓取（可稍后重试或用TXT导入）' +
+    (apiErr ? ' [接口异常: ' + apiErr.message + ']' : ''));
   return { sourceType: 'qqmusic', id: String(mid), name, platform: 'QQ音乐', items };
 }
 
@@ -971,27 +1045,27 @@ async function fetchKugouPlaylist(inputUrl) {
     } catch {}
   }
   if (!sid) throw new Error('未能识别酷狗歌单ID（链接应包含 specialid=xxxxx 或 songlist/xxxx）');
-  const api = 'https://msearch.kugou.com/clientuser/plist.php?specialid[]=' + encodeURIComponent(sid[1]);
-  const text = await fetchTextAuto(api);
+  // 实测（2026-11-28，特殊ID 1182612 / 1361333 / 2725725 / gckd777453266）：
+  //   msearch.kugou.com/clientuser/plist.php  → 12 字节 "helo world!"（已废弃）
+  //   www.kugou.com/songlist/<id>/            → 16643 字节「网址可能不正确」错误页（无 Cookie 一律如此）
+  //   m.kugou.com/plist/index/<id>.json       → 10KB SPA 空壳 HTML（JS 渲染，无服务端数据）
+  // 结论：游客态下酷狗无可用服务端接口，只能给出明确诊断
   let items = [];
   try {
-    const j = JSON.parse(text);
-    const info = j[sid[1]] || j[String(sid[1])] || Object.values(j)[0];
-    const list = (info && (info.list || info.songs)) || [];
-    for (const t of list) {
-      const title = (t.songname || t.filename || '').split('-').pop().trim() || (t.song_name || '').trim();
-      const author = (t.singername || t.author_name || '').trim();
-      if (title) items.push({ title, author, bvid: '', aid: 0 });
+    const text = await fetchTextAuto('https://msearch.kugou.com/clientuser/plist.php?specialid[]=' + encodeURIComponent(sid[1]));
+    if (text && text.trim() !== 'helo world!') {
+      const j = JSON.parse(text);
+      const info = j[sid[1]] || j[String(sid[1])] || Object.values(j)[0];
+      const list = (info && (info.list || info.songs)) || [];
+      for (const t of list) {
+        const title = (t.songname || t.filename || '').split('-').pop().trim() || (t.song_name || '').trim();
+        const author = (t.singername || t.author_name || '').trim();
+        if (title) items.push({ title, author, bvid: '', aid: 0 });
+      }
     }
-  } catch {
-    const rows = String(text).match(/"songname":"([^"]+)"[^}]*?"singername":"([^"]+)"/g) || [];
-    for (const r of rows) {
-      const ms = r.match(/"songname":"([^"]*)"[\s\S]*?"singername":"([^"]*)"/);
-      if (ms) items.push({ title: decodeURIComponent(ms[1].replace(/\\u([\da-f]{4})/gi, (m,g)=>String.fromCharCode(parseInt(g,16)))), author: decodeURIComponent(ms[2].replace(/\\u([\da-f]{4})/gi, (m,g)=>String.fromCharCode(parseInt(g,16)))), bvid: '', aid: 0 });
-    }
-  }
+  } catch {}
   if (!items.length) items = await fetchKugouViaPageHtml(sid[1]);
-  if (!items.length) throw new Error('酷狗歌单获取失败或为空（该接口可能需Referer头，建议改用TXT导出导入）');
+  if (!items.length) throw new Error('酷狗歌单获取失败（实测该平台游客态下三个服务端接口均已失效：plist.php 返回 "helo world!"、歌单页返回错误页、移动端为 SPA 空壳）。请改用 TXT 导出导入。');
   return { sourceType: 'kugou', id: sid[1], name: '酷狗歌单' + sid[1], platform: '酷狗音乐', items };
 }
 
@@ -1002,21 +1076,27 @@ async function fetchKuwoPlaylist(inputUrl) {
     try { const real = await resolveShortUrlGeneric(inputUrl); rid = real.match(/rid=(\d+)/i) || real.match(/(\d{6,})/); } catch {}
   }
   if (!rid) throw new Error('未能识别酷我歌单ID（链接应包含 rid=xxxxx）');
-  const api = 'http://www.kuwo.cn/api/www/playlist/playListInfo?rid=' + encodeURIComponent(rid[1]) + '&pn=1&ps=300&httpsStatus=1';
-  let items = [], name = '酷我歌单' + rid[1];
+  // 实测（2026-11-28，rid=1792803823）：http:// 会 301，改 https 后返回
+  //   {"success":false,"message":"The request is illegal!"} — 该接口需 csrf/kw_token Cookie
+  // 移动端 mobileservice.kuwo.cn/player/getPlaylistSongs 超时。游客态无可用的酷我接口。
+  const api = 'https://www.kuwo.cn/api/www/playlist/playListInfo?rid=' + encodeURIComponent(rid[1]) + '&pn=1&ps=300&httpsStatus=1';
+  let items = [], name = '酷我歌单' + rid[1], apiErr = null;
   try {
     const j = JSON.parse(await fetchTextAuto(api));
-    const pl = j.data && j.data.plist;
-    name = (j.data && j.data.name) || name;
-    for (const t of (pl || [])) {
-      const title = (t.name || '').trim();
-      if (title) items.push({ title, author: (t.artist || '').trim(), bvid: '', aid: 0 });
+    if (j.success === false) { apiErr = j.message; }
+    else {
+      const pl = j.data && j.data.plist;
+      name = (j.data && j.data.name) || name;
+      for (const t of (pl || [])) {
+        const title = (t.name || '').trim();
+        if (title) items.push({ title, author: (t.artist || '').trim(), bvid: '', aid: 0 });
+      }
     }
-  } catch {}
+  } catch (e) { apiErr = e.message; }
   if (!items.length) {
     // 旧版接口兜底
     try {
-      const text = await fetchTextAuto('http://mobileservice.kuwo.cn/player/getPlaylistSongs?pid=' + encodeURIComponent(rid[1]));
+      const text = await fetchTextAuto('https://mobileservice.kuwo.cn/player/getPlaylistSongs?pid=' + encodeURIComponent(rid[1]));
       const rows = String(text).match(/"name":"([^"]+)"[^}]*?"artist":"([^"]*)"/g) || [];
       for (const r of rows) {
         const ms = r.match(/"name":"([^"]*)"[\s\S]*?"artist":"([^"]*)"/);
@@ -1024,28 +1104,41 @@ async function fetchKuwoPlaylist(inputUrl) {
       }
     } catch {}
   }
-  if (!items.length) throw new Error('酷我歌单获取失败或为空（建议改用TXT导出导入）');
+  if (!items.length) throw new Error('酷我歌单获取失败（实测游客态被拒: ' + (apiErr || '接口不可用') + '）。该平台接口需登录 Cookie，请改用 TXT 导出导入。');
   return { sourceType: 'kuwo', id: rid[1], name, platform: '酷我音乐', items };
 }
 
 // ---- 咪咕音乐 ----
+// 实测（2026-11-28，歌单 id=196418283）：
+//   旧端点 m.music.migu.cn/migumusic/h5/playlist/songs → 301 Moved Permanently（已废弃）
+//   可用端点 app.c.nf.migu.cn/MIGUM2.0/v1.0/user/queryMusicListSongs.do
+//     → {"code":"000000","info":"success","totalCount":11,"list":[...]}
+//     → 歌曲字段 songName，歌手字段 singerName（多人以 | 分隔）
 async function fetchMiguPlaylist(inputUrl) {
-  let cid = inputUrl.match(/(?:columnId|playlistId|albumId)=([\w]+)/i) || inputUrl.match(/collect\/([\w]+)/i);
+  let cid = inputUrl.match(/(?:columnId|playlistId|albumId|musicListId)=([\w]+)/i) || inputUrl.match(/collect\/([\w]+)/i);
   if (!cid) {
-    try { const real = await resolveShortUrlGeneric(inputUrl); cid = real.match(/(?:columnId|playlistId|albumId)=([\w]+)/i) || real.match(/collect\/([\w]+)/i); } catch {}
+    try { const real = await resolveShortUrlGeneric(inputUrl); cid = real.match(/(?:columnId|playlistId|albumId|musicListId)=([\w]+)/i) || real.match(/collect\/([\w]+)/i); } catch {}
   }
   if (!cid) throw new Error('未能识别咪咕歌单ID（链接应包含 columnId=... 或歌单页地址）');
-  const api = 'https://m.music.migu.cn/migumusic/h5/playlist/songs?playlistId=' + encodeURIComponent(cid[1]) + '&pageSize=200&pageIndex=0';
-  let items = [];
-  try {
-    const j = JSON.parse(await fetchTextAuto(api));
-    const list = (j.data && (j.data.songs || j.data.list)) || [];
-    for (const t of list) {
-      const title = (t.songName || t.name || '').trim();
-      if (title) items.push({ title, author: (t.singerName || t.artist || '').trim(), bvid: '', aid: 0 });
-    }
-  } catch {}
-  if (!items.length) throw new Error('咪咕歌单获取失败或为空（建议改用TXT导出导入）');
+  const api = 'https://app.c.nf.migu.cn/MIGUM2.0/v1.0/user/queryMusicListSongs.do?musicListId=' +
+    encodeURIComponent(cid[1]) + '&pageNo=1&pageSize=200';
+  let j = null;
+  try { j = JSON.parse(await fetchTextAuto(api)); } catch (e) {
+    throw new Error('咪咕歌单获取失败: ' + e.message + '（建议改用TXT导出导入）');
+  }
+  const list = (j && j.list) || [];
+  if (!list.length) {
+    throw new Error('咪咕歌单获取失败或为空 (code=' + (j && j.code || '?') + ', info=' + (j && j.info || '?') + ')');
+  }
+  const items = [];
+  for (const t of list) {
+    const title = (t.songName || t.musicName || t.name || '').trim();
+    if (!title) continue;
+    // 多人歌手以 | 分隔，统一成 " / " 便于后续标题拆分
+    const author = String(t.singerName || t.singer || t.artist || '').split('|').map(s => s.trim()).filter(Boolean).join(' / ');
+    items.push({ title, author, bvid: '', aid: 0 });
+  }
+  if (!items.length) throw new Error('咪咕歌单解析结果为空');
   return { sourceType: 'migu', id: cid[1], name: '咪咕歌单' + cid[1], platform: '咪咕音乐', items };
 }
 

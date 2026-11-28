@@ -1,1 +1,4 @@
 build/
+*.orig.html
+_verify_*.tmp
+ovalnob歌单.txt

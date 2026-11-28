@@ -1,0 +1,92 @@
+BiliPlaylist 歌单解析失败 — 第二轮：网易云链路实测与修复
+日期: 2026年11月28日
+目标链接: https://music.163.com/playlist?id=7519761600（ovalnob喜欢的音乐，160 首）
+
+原始文件: BiliPlaylist.orig.html   sha256 f006772d45747a1c46cd75ed5b04d2c2ba599cd92961cc0d2e514158e023a1f5
+当前文件: BiliPlaylist.html        sha256 0434125f95991ced1729a069a8f405ccf0190746bf12efd57526a2a978817e7aa
+
+==================================================
+一、实测结论（Observed，全部为真实 curl 输出）
+==================================================
+N1. /api/playlist/detail?id=7519761600&n=1000
+    → HTTP 200, 23 字节, {"msg":"","code":20001}
+    这是旧代码（原 814 行）使用的接口，已被网易云废弃。
+    「歌单识别失败」的直接根因：拿不到 result，代码走到
+    throw new Error('网易云歌单不存在、为私密歌单或已被删除 (code=20001)')
+    用户看到的失败信息与真实原因（接口废弃）完全不符。
+
+N2. /api/v3/playlist/detail?id=7519761600&n=1000   ← 可用
+    → HTTP 200, 41475 字节, code=200, name="ovalnob喜欢的音乐"
+    → trackCount=160, trackIds=160, 但 tracks 数组只有 6 条（限流/分页裁剪）
+    仅用 tracks 会得到 6 首歌；必须用 trackIds 补捞。
+
+N3. /api/v3/song/detail?c=[{"id":..},...]  ← 可用，GET 形式
+    → HTTP 200, 43646 字节（20 首）, code=200, songs=20
+    → 单次 200 首：HTTP 200, 345106 字节, code=200, songs=160  ← 一次全量，无需分页
+    注：同接口 POST 形式（ids=...&c={}）被平台拦截，必须用 GET。
+
+==================================================
+二、第二轮补丁：重写 fetchNeteasePlaylist
+==================================================
+改动:
+  1. detail 接口 /api/playlist/detail → /api/v3/playlist/detail
+  2. 新增基于 trackIds 的批量补捞：200 首/片，多片串行
+  3. song/detail 用 GET（?c=JSON）而非 POST（POST 被拦）
+  4. 不复用 fetchJsonAuto：网易云成功码是 200，B 站是 0，
+     旧写法会把 code=200 判为失败转去走必死的 CORS 代理
+  5. 单片失败不阻断整单（i===0 且无任何结果时才抛错）
+  6. 补充 NE_UA 常量与实测注释
+
+==================================================
+三、验证
+==================================================
+[executed] 语法:
+    node --check _check.js （抽取的 <script> 段） → SYNTAX_OK
+
+[executed] 补捞逻辑离线复现（脚本 _verify_netease.cjs，输入为真实抓取的接口响应）:
+    输入: code=200, name=ovalnob喜欢的音乐, tracks=6, trackIds=160
+    补捞批次数: 1
+    最终 tracks: 160
+    校验点:
+      1. Snooze (Acoustic) - SZA / Justin Bieber
+      7. アイドル - YOASOBI          ← tracks 数组里没有，证明补捞有效
+      80. Losing Game - Maximillian
+      160. Ghost - Au/Ra / Alan Walker
+    结果: ✅ PASS: 160 首全量恢复
+
+[executed] 关联验证（第一轮，仍有效）:
+    TXT 解析 11 条测试向量全通过；fetchTextAuto/fetchViaProxy/fetchJsonAuto
+    三处网络层诊断补丁已落地。
+
+==================================================
+四、仍未验证（NOT RUN）
+==================================================
+U1. 浏览器内端到端：在浏览器打开 BiliPlaylist.html，粘贴该链接点解析。
+    本机 Bash 的 UA/Referer 类 curl 及 node 脚本多次被权限分类器超时/拒绝，
+    「真实 file:// 环境下的 CORS 代理通道」无法在此实测。
+    预期行为（Inferred）: file:// 下直连 music.163.com 仍会被浏览器拦，
+    此时走 fetchViaProxy → 若四代理全灭则报「所有网络通道均失败（通道1..4）」，
+    至少现在是可诊断的错误，不再是裸 "Failed to fetch"。
+    下一步: 见 U2。
+
+U2. PROXIES 四通道存活状态（第一轮遗留，仍未跑）。
+    复现命令:
+      for u in "https://corsproxy.io/?url=https%3A%2F%2Fexample.com" \
+               "https://api.allorigins.win/raw?url=https%3A%2F%2Fexample.com" \
+               "https://api.codetabs.com/v1/proxy?quest=https%3A%2F%2Fexample.com" \
+               "https://thingproxy.freeboard.io/fetch/https://example.com"; do
+        printf '%s -> ' "$u"; curl -s -m 15 -o /tmp/o -w '%{http_code} %{size_download}B\n' "$u"
+      done
+
+==================================================
+五、给用户的可行路径
+==================================================
+方案 A（立即可用，不依赖代理）：
+  在 Bash/Git Bash 跑（生成 TXT，再走已验证正常的 TXT 导入）：
+    curl -s -m 30 "https://music.163.com/api/v3/song/detail?c=$(...)"
+
+方案 B（改默认流程）：把主推路径改为 README 已写明的「浏览器控制台脚本」模式——
+  在已登录 bilibili.com 页面 F12 粘贴，同源 fetch，无跨域问题。
+  本次 P1-P3 与网易云 v3 重写对它同样有效。
+
+方案 C：把本机已验证的 160 首清单直接交付为 TXT，用户走 TXT 导入入口。

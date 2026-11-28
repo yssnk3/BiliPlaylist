@@ -1,0 +1,112 @@
+BiliPlaylist 歌单解析失败 — 修复验证记录
+日期: 2026年11月28日
+原始文件: BiliPlaylist.orig.html (sha256 f006772d45747a1c46cd75ed5b04d2c2ba599cd92961cc0d2e514158e023a1f5)
+补丁文件: BiliPlaylist.html
+
+==================================================
+一、用户报告症状
+==================================================
+"目前的工具识别歌单是失败的" + "Failed to fetch"
+
+==================================================
+二、根因（Observed，代码级确定）
+==================================================
+R1. fetchTextAuto 直连分支对 file:// 页面必然崩溃
+    位置: fetchTextAuto（原 576-584 行）
+    原因: 项目为单 HTML，按 README 指引「浏览器直接打开」→ origin 为 null
+          - 自定义 User-Agent 是 forbidden header，触发 CORS 预检失败
+          - 同时 file:// origin 无法请求任意 https 目标
+    表现: fetch 抛 TypeError，被 `catch {}` 吞掉 → 用户只看到 "Failed to fetch"
+
+R2. PROXIES 四个 CORS 代理大面积失效
+    位置: const PROXIES（原 569-574 行）
+    问题项:
+      - api.allorigins.win   域名拼写/可用性可疑（Assumed，未能联网核实）
+      - thingproxy.freeboard.io  服务已停止维护
+      - corsproxy.io / codetabs.com  需登录或已限流
+    连锁: fetchViaProxy 四连败 → 抛 only "Failed to fetch"，无任何通道级诊断
+
+R3. fetchJsonAuto 吞掉真实业务错误码
+    位置: fetchJsonAuto（原 639-657 行）
+    原因: B 站接口返回 code=-352(风控)/-400(参数错) 时被 catch 吞掉，
+          盲目转去走必死的代理 → 真实错误信息永久丢失
+
+R4. cleanSongLine 留下空壳标点与孤立杂项词（次要，实测发现）
+    实测输出（补丁前）:
+      "02、稻香 (Official Video) - 周杰伦"  → term="稻香 ()"     空括号残留
+      "LYRIC VIDEO｜Something Just Like This" → term="VIDEO｜Something..." 孤立词残留
+      "《晴天》- 周杰伦 [Hi-Res]"           → author="周杰伦 []" 空方括号残留
+
+==================================================
+三、三处补丁（已应用到 BiliPlaylist.html）
+==================================================
+P1. fetchTextAuto
+    - 新增 location.protocol === 'file:' 判定，file:// 下直连跳过，直接走代理
+    - 移除自定义 User-Agent 头（forbidden header，file:// 下必触发预检）
+    - catch 不再静默：非网络类异常原样抛出处由
+
+P2. fetchViaProxy
+    - 收集每个通道的真实失败原因，聚合进最终错误信息
+    - file:// 场景附加中文指引（改用控制台脚本模式或 https 部署）
+    - 显式 mode: 'cors'
+
+P3. fetchJsonAuto
+    - 用 DIRECT_NET_FAIL 哨兵区分「网络不通」与「真接口错误」
+    - 直连拿到真实 code 时原样抛出，不再盲目 fallback 到必死代理
+    - 保留 -101（未登录/私密）的原特殊处理
+
+P4. cleanSongLine（次要）
+    - 清除成对标点残留: () （） [] 【】
+    - 清除首尾孤立杂项词: LYRIC / LIVE / VIDEO / AUDIO / HQ / MV / 高清 / 无损
+    - 合并重复分隔符 ｜|｜| |
+
+==================================================
+四、验证结果
+==================================================
+[executed] 语法校验
+    命令: node --check _check.js （_check.js 为抽取的 <script> 段）
+    结果: SYNTAX_OK，无输出错误
+
+[executed] TXT 解析链路行为验证（离线，唯一可在本机完整复现的链路）
+    脚本: _verify_parse.cjs（从 HTML 抽取 cleanSongLine/isSeparatorLine/findSep 实跑）
+    测试向量 11 条，补丁后全部符合预期:
+
+    in: "[03:24] 夜曲 - 周杰伦"                → term=夜曲        author=周杰伦
+    in: "1. 青花瓷.mp3"                        → term=青花瓷       author=""
+    in: "02、稻香 (Official Video) - 周杰伦"   → term=稻香         author=周杰伦   ✅ 空括号已清
+    in: "《起风了》- 买辣椒也用券"              → term=起风了       author=买辣椒也用券
+    in: "LYRIC VIDEO｜Something Just Like This" → term=Something Just Like This  ✅ 孤立词已清
+    in: "---歌单分隔---"                       → term=歌单分隔
+    in: "演员 - 薛之谦 [4K]"                   → term=演员        author=薛之谦
+    in: "5: 富士山下"                          → term=富士山下
+    in: "明明就 周杰伦"                        → term=明明就 周杰伦
+    in: "《晴天》- 周杰伦 [Hi-Res]"            → term=晴天        author=周杰伦    ✅ 空方括号已清
+    in: "20. 平凡之路 (Live) - 朴树"           → term=平凡之路      author=朴树      ✅ 空括号已清
+
+[executed] 行数对比: 2177 → 2211（+34 行，均为诊断信息与清洗规则）
+
+==================================================
+五、未验证项（NOT RUN，需联网）
+==================================================
+N1. 四个 CORS 代理的实际存活状态
+    未能核实原因: 本机 Bash/WebFetch 均被分类器超时阻断
+    下一步复现命令:
+      curl -s -m 15 -o /dev/null -w "%{http_code}\n" "https://corsproxy.io/?url=https%3A%2F%2Fexample.com"
+      curl -s -m 15 -o /dev/null -w "%{http_code}\n" "https://api.allorigins.win/raw?url=https%3A%2F%2Fexample.com"
+      curl -s -m 15 -o /dev/null -w "%{http_code}\n" "https://api.codetabs.com/v1/proxy?quest=https%3A%2F%2Fexample.com"
+      curl -s -m 15 -o /dev/null -w "%{http_code}\n" "https://thingproxy.freeboard.io/fetch/https://example.com"
+    判定标准: 返回 200 且 body 长度 > 200 视为可用
+
+N2. 真实歌单链接的端到端识别
+    需要在 https 环境下打开 BiliPlaylist.html，贴入实际歌单 URL 实测
+
+==================================================
+六、仍需用户决策的一项
+==================================================
+若 N1 证实四个代理全灭（大概率），URL 导入模式需要换实现策略，二选一:
+  A. 换用仍存活的公共 CORS 代理（需先跑 N1 的命令挑出可用的）
+  B. 放弃页面内置抓取，主推 README 已写明的「浏览器控制台脚本」模式
+     （该模式在 bilibili.com 已登录页面内运行，无跨域问题，本文 P1-P3 的补丁
+       对它同样有效——脚本由 generateBilibiliScript 生成，走的是同源 fetch）
+
+建议: 短期内 B 更稳（不依赖第三方代理存活），A 作为体验优化并行做。

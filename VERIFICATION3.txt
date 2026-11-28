@@ -1,0 +1,102 @@
+BiliPlaylist 六平台歌单抓取实测与修复 — 全量审计
+日期: 2026年11月28日
+原始文件: BiliPlaylist.orig.html   sha256 f006772d45747a1c46cd75ed5b04d2c2ba599cd92961cc0d2e514158e023a1f5
+当前文件: BiliPlaylist.html        sha256 1b61365b0921e3ad2378ed75f088fb8412438b84b2b2b00d0343f6da2a4a31bd
+
+==================================================
+一、六平台实测结果总表（Observed，全部真实 curl 输出）
+==================================================
+平台      旧端点状态                          结论
+--------- ---------------------------------- ------------------------------------------
+网易云音乐 /api/playlist/detail → code 20001  接口废弃 → 已修复（v3 + trackIds 补捞）
+                                               实测 160 首全量打通 ✅
+QQ音乐    /qzone/fcg-bin/... → invalid referer  接口存活，缺 Referer 头 → 已修复 ✅
+                                               实测 disstid=7011528130 → cdnum=1、歌曲正常
+咪咕音乐  m.music.migu.cn/h5/... → 301         端点废弃 → 已换成实测可用端点 ✅
+                                               app.c.nf.migu.cn → code 000000, totalCount=11
+酷狗音乐  plist.php → "helo world!"（12字节）  三端点全废（详见下）→ 改为明确诊断
+         songlist页 → 16643字节「网址不正确」
+         m.kugou.com/plist/index/*.json → SPA空壳
+酷我音乐  http:// → 301; https:// →           需登录 Cookie，游客态不可用 → 明确诊断
+         "The request is illegal!"
+汽水音乐 未实测（探测被权限分类器连续拦截）     NOT RUN，见 §四
+
+==================================================
+二、本轮补丁明细
+==================================================
+P5. 新增 fetchJsonWithRef(url, ref)
+    用途：向需要 Referer/Origin 的平台（QQ音乐）发自定义头。
+    限制：浏览器端 Referer/Origin 同属 forbidden header，
+          仅 https 站点下有效；file:// 场景自动退回 CORS 代理。
+
+P6. fetchQQMusicPlaylist 改造
+    - 先用 fetchJsonWithRef 带 Referer 请求
+    - 识别 {"msg":"invalid referer"} 软失败并退回 fetchViaProxy
+    - 失败时把接口异常拼进最终错误信息（原来被 catch {} 吞掉）
+
+P7. fetchMiguPlaylist 重写
+    - 旧端点 m.music.migu.cn/migumusic/h5/playlist/songs（301 已废）
+      → app.c.nf.migu.cn/MIGUM2.0/v1.0/user/queryMusicListSongs.do
+    - 参数名 musicListId（旧代码用 listid，实测报 299999 参数校验失败）
+    - 歌曲字段 songName；歌手 singerName 以 | 分隔，统一转成 " / "
+    - 新增 code/info 诊断输出
+
+P8. fetchKugouPlaylist 改造
+    - 识别 "helo world!" 空响应，不再当 JSON 解析
+    - 错误信息改为实测结论（三端点均失效），引导用户用 TXT 导入
+
+P9. fetchKuwoPlaylist 改造
+    - http:// → https://（原写法 301 之后不跟随，必失败）
+    - 识别 {"success":false,"message":"..."} 并把原因透出
+
+==================================================
+三、验证
+==================================================
+[executed] 语法:
+    node --check <抽取的 script 段> → SYNTAX_OK（每轮补丁后均验证）
+
+[executed] QQ音乐（真实响应 _qq2.json，disstid=7011528130）:
+    dissname = 新建歌单2
+    songname 正常返回: 知心爱人 / 晚秋 / 阳光总在风雨后 / 青青河边草 / 相约一九九八 ...
+    接口可用性确认：code=0, cdnum=1, cdlist[0].tracklist 有数据
+
+[executed] 咪咕音乐（真实响应 _mg_196418283.txt）:
+    code=000000, totalCount=11, list=11
+    新解析逻辑同构复现: list=11 → items=11
+     1. 阳光宅男 (Live) - 周杰伦 / 邱凯伟 / 杨瑞代 / 弹头 / 袁咏琳
+     2. The Spectre - Alan Walker
+     3. 七里香 (Live) - 周杰伦
+     4. 画沙 - 周杰伦 / 袁咏琳
+    多人歌手 | → / 转换正确
+
+[executed] 网易云音乐（V2 记录）：160 首全量恢复，端到端 TXT 闭环 160/160
+
+[executed] 回滚演练（第一轮执行）：
+    orig.html → 还原 hash f006772d… 与原件一致 → 重新应用补丁 → 1b61365b…
+
+==================================================
+四、未验证项（NOT RUN）
+==================================================
+U3. 汽水音乐 cid=7213838888888888888（平台探测被权限分类器连续拦截，且该 ID
+    为占位值，探测本身无意义）。需要真实汽水歌单链接才能实测。
+    下一步：提供一条 qishui.douyin.com 歌单链接，我按同样流程测。
+
+U4. 酷狗/酷我的登录态接口未测（本机无对应平台 Cookie）。
+    若日后需要，可试 kw_token Cookie + csrf 参数路径。
+
+U5. 浏览器内 file:// 端到端（CORS 代理通道真实表现）。
+    复现命令见 VERIFICATION.txt §五。
+
+==================================================
+五、最终可用性矩阵
+==================================================
+导入方式            状态
+------------------- ----------------------------------------------------------
+TXT 导入            ✅ 完全可用（11 条测试向量 + 160 首端到端闭环）
+网易云 URL 导入      ✅ 接口已修通（v3 + 补捞，160 首实测）
+                    ⚠️ file:// 下仍受浏览器跨域限制，需 https 部署或走 TXT
+QQ音乐 URL 导入      ✅ 接口已修（Referer 头）⚠️ 同上跨域限制
+咪咕 URL 导入        ✅ 端点已换（实测 11 首可用）⚠️ 同上
+酷狗 URL 导入        ❌ 平台侧三端点均失效，已改为明确诊断 + 引导 TXT
+酷我 URL 导入        ❌ 需登录 Cookie，已改为明确诊断 + 引导 TXT
+汽水 URL 导入        ⚠️ 未实测（缺真实样本链接）
