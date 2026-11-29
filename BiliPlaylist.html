@@ -569,851 +569,6 @@ function escapeHtml(str) {
     .replace(/"/g, '&quot;').replace(/'/g, '&#39;');
 }
 // ============================================================
-// Playlist URL Recognition & Fetching (直接/间接识别)
-// 支持: B站歌单/收藏夹、网易云音乐、QQ音乐、汽水音乐、酷狗、酷我、咪咕
-// ============================================================
-const PROXIES = [
-  u => 'https://corsproxy.io/?url=' + encodeURIComponent(u),
-  u => 'https://api.allorigins.win/raw?url=' + encodeURIComponent(u),
-  u => 'https://api.codetabs.com/v1/proxy?quest=' + encodeURIComponent(u),
-  u => 'https://thingproxy.freeboard.io/fetch/' + u,
-];
-
-async function fetchTextAuto(url) {
-  // file:// 打开时无 origin，禁止发送自定义头（User-Agent 属 forbidden header，且会触发跨域预检）
-  // 统一走代理；在 https 站点下则直连，尽量拿全页面
-  const isFile = location.protocol === 'file:';
-  if (!isFile) {
-    try {
-      const res = await fetch(url, { credentials: 'omit', signal: AbortSignal.timeout(12000) });
-      if (res.ok) { const t = await res.text(); if (t && t.length > 200) return t; }
-      throw new Error('直连失败 HTTP ' + res.status);
-    } catch (e) {
-      const netErr = /Failed to fetch|NetworkError|ERR_/i.test(String(e && e.message));
-      if (!netErr) throw new Error('fetchTextAuto 直连异常: ' + (e && e.message || e));
-    }
-  }
-  return fetchViaProxy(url);
-}
-
-// 部分平台校验 Referer/Origin（实测 QQ音乐 c.y.qq.com 缺 Referer 时返回 {"msg":"invalid referer"}）
-// 浏览器端发自定义 Referer/Origin 同属 forbidden header，仅在非 file:// 的 https 环境下附加
-async function fetchJsonWithRef(url, ref) {
-  if (location.protocol === 'file:') return fetchViaProxy(url);
-  const headers = ref ? { 'Referer': ref, 'Origin': ref.replace(/\/$/, '') } : {};
-  const res = await fetch(url, { credentials: 'omit', headers, signal: AbortSignal.timeout(15000) });
-  if (!res.ok) throw new Error('HTTP ' + res.status);
-  return res.json();
-}
-
-function fid0(u){ return u.searchParams.get('fid') || u.searchParams.get('media_id'); }
-function parseBiliUrl(input) {
-  if (!input) return null;
-  const m = String(input).trim().match(/https?:\/\/[^"'<>\s]+/i);
-  const urlStr = m ? m[0] : null;
-  if (!urlStr) return null;
-  let u;
-  try { u = new URL(urlStr); } catch { return null; }
-  const host = u.hostname.replace(/^m\./, '').toLowerCase();
-  if (!/(bilibili\.com|b23\.tv)$/i.test(host)) return null;
-  let mid = u.searchParams.get('mid') || u.searchParams.get('uid');
-  let sm = u.pathname.match(/^\/space\/(\d+)/);
-  if (sm) mid = mid || sm[1];
-  // medialist 优先（www.bilibili.com/medialist/jump/ml.., bilibili.com/list/ml.., space.bilibili.com/<mid>/list/ml..）
-  // /medialist/jump/ml... 或任意位置的 /list/ml...（如 space.bilibili.com/<mid>/list/ml...）
-  let mm2 = u.pathname.match(/^\/medialist\/jump\/m[lc](\d+)/i);
-  if (mm2) return { kind: 'medialist', sid: mm2[1], mid: mid || '', url: urlStr };
-  let ml = u.pathname.match(/(?:^|\/)list\/(?:ml|ML)?(\d+)/i);
-  if (ml) return { kind: 'medialist', sid: ml[1], mid: mid || '', url: urlStr };
-  let sp = u.pathname.match(/^\/(space\/)?(\d+)(\/|$)/);
-  if (sp && !fid0(u)) return { kind: 'space', mid: sp[2], url: urlStr };
-  if (host === 'b23.tv') return { kind: 'redirect', url: urlStr };
-  let mf = u.pathname.match(/^\/(?:video|favlist)?/);
-  let fid = u.searchParams.get('fid') || u.searchParams.get('media_id');
-  if (/^\/video\/(ML|mc)/i.test(u.pathname) && !fid) {
-    const mm = u.pathname.match(/^\/video\/(?:ML|mc)(\d+)/i);
-    if (mm) return { kind: 'medialist', sid: mm[1], mid: mid || '', url: urlStr };
-  }
-  if (fid) return { kind: 'favfolder', fid: fid, mid: mid || '', url: urlStr };
-  if (mid) return { kind: 'space', mid: mid, url: urlStr };
-  return { kind: 'unknown', url: urlStr };
-}
-
-async function fetchViaProxy(url) {
-  const reasons = [];
-  for (let i = 0; i < PROXIES.length; i++) {
-    try {
-      const res = await fetch(PROXIES[i](url), { mode: 'cors', signal: AbortSignal.timeout(15000) });
-      if (!res.ok) throw new Error('HTTP ' + res.status);
-      const text = await res.text();
-      if (text && text.length > 2) return text;
-      throw new Error('空响应');
-    } catch (e) {
-      const msg = (e && e.message) || String(e);
-      if (i === PROXIES.length - 1) reasons.push('最后一个通道 ' + msg);
-      else reasons.push('通道' + (i + 1) + ': ' + msg);
-    }
-  }
-  // 带上每通道的真实失败原因，避免只剩一句 "Failed to fetch"
-  throw new Error('所有网络通道均失败（' + reasons.join(' | ') + '）。' +
-    (location.protocol === 'file:'
-      ? '当前为 file:// 本地打开，浏览器会拦截跨域请求，请改用「浏览器控制台脚本」模式，或在 https 站点下部署本页。'
-      : ''));
-}
-
-async function fetchJsonDirect(url) {
-  try {
-    const res = await fetch(url, { credentials: 'include', signal: AbortSignal.timeout(15000) });
-    if (!res.ok) throw new Error('direct HTTP ' + res.status);
-    return res.json();
-  } catch (e) {
-    // file:// 下 fetch 必然抛 TypeError，这里区分「网络不通」与「真接口错误」
-    if (!/Failed to fetch|NetworkError|ERR_/i.test(String(e && e.message))) throw e;
-    const err = new Error('DIRECT_NET_FAIL');
-    err.cause = e;
-    throw err;
-  }
-}
-
-async function fetchJsonAuto(apiUrl) {
-  // 优先直连（本页面与 B 站同属 https 时带 cookie 可用），失败再走 CORS 代理
-  let j = null, netFail = false;
-  try {
-    j = await fetchJsonDirect(apiUrl);
-  } catch (e) {
-    if (e.message === 'DIRECT_NET_FAIL') netFail = true;
-    else throw new Error('B站接口异常: ' + e.message);
-  }
-  if (!netFail && j) {
-    if (j.code === 0) return j;
-    if (j.code === -101) throw new Error('账号未登录或需要隐私权限 (code -101)');
-    // 直连拿到了真实业务错误码，不再盲目fallback到必死代理——原样抛出，保住真实原因
-    throw new Error((j.message || 'API错误') + ' (code=' + j.code + ')');
-  }
-  const text = await fetchViaProxy(apiUrl);
-  let pj;
-  try { pj = JSON.parse(text); } catch { throw new Error('代理返回内容无法解析（可能被风控拦截），可尝试下载TXT模式'); }
-  if (pj.code !== 0) {
-    if (pj.code === -101) throw new Error('该歌单为私密内容，需切换到「浏览器控制台脚本」模式在已登录页面运行');
-    throw new Error(pj.message || ('API错误 code=' + pj.code));
-  }
-  return pj;
-}
-
-const SHORT_HOST_RE = /^(b23\.tv|url\.cn|t\.cn|u\.163\.com|c\.y.qq\.com|d\.music\.163\.com|music\.163\.com|y\.qq\.com|qishui\.music|www\.qishui\.music|kugou\.com|www\.kugou\.com|kuwo\.cn|www\.kuwo\.cn|m\.guoshance|miguvideo?\.com|aifantv)/i;
-
-// 通用短链展开：优先跟随重定向读取 res.url；被 CORS 拦截时走代理读取 HTML 中的跳转目标
-async function resolveShortUrlGeneric(shortUrl) {
-  // 从任意 HTML/文本中提取跳转目标（meta refresh / location.href / <a href>）
-  const pickTarget = (text) => {
-    const pats = [
-      /(?:location\.href|window\.location)\s*=\s*['"]([^'"]+)['"]/i,
-      /url=['"]?([^'">;\s]+)['"]?/i,                       // meta http-equiv=refresh
-      /<a[^>]+href=["']((?:https?:)?\/\/[^"']+)["']/i,
-      /"(https?:\/\/[^"]+)"/i,
-    ];
-    for (const p of pats) {
-      const m = String(text).match(p);
-      if (m && /^https?:\/\//i.test(m[1])) return m[1];
-      if (m && /^\/\//.test(m[1])) return 'https:' + m[1];
-    }
-    return null;
-  };
-  try {
-    const res = await fetch(shortUrl, { method: 'GET', redirect: 'follow', signal: AbortSignal.timeout(10000), credentials: 'omit' });
-    const finalUrl = decodeURIComponent(res.url || '');
-    if (finalUrl && finalUrl !== shortUrl && !SHORT_HOST_RE.test(new URL(finalUrl).hostname)) return finalUrl;
-    // 有些服务把跳转写在响应页面里
-    const html = await res.text();
-    const t = pickTarget(html);
-    if (t) return t;
-    if (finalUrl && finalUrl !== shortUrl) return finalUrl;
-  } catch {}
-  const text = await fetchViaProxy(shortUrl);
-  const t = pickTarget(text);
-  if (t) return t;
-  const m = text.match(/https?:\/\/[^"'<>\s\\]+/i);
-  if (m && !SHORT_HOST_RE.test(new URL(m[0]).hostname)) return m[0];
-  throw new Error('无法解析短链接，请在浏览器打开后复制完整地址');
-}
-
-async function resolveShortUrl(shortUrl) {
-  try {
-    const res = await fetch(shortUrl, { method: 'GET', redirect: 'follow', signal: AbortSignal.timeout(10000) });
-    return decodeURIComponent(res.url);
-  } catch {
-    const text = await fetchViaProxy(shortUrl);
-    const m = text.match(/https?:\/\/www\.bilibili\.com[^"'\s<>\\]+/i);
-    if (m) return m[0];
-    throw new Error('无法解析短链接，请在浏览器打开后复制完整地址');
-  }
-}
-
-async function fetchMedialistItems(sid, mid) {
-  const items = [];
-  let pn = 1, ps = 20, total = -1;
-  while (total < 0 || items.length < total) {
-    const u = 'https://api.bilibili.com/x/v2/medialist/resource/list?type=1&biz_id=' + encodeURIComponent(sid) +
-      '&bvid=&mobi_app=web_pc&ps=' + ps + '&pn=' + pn + '&direction=false&sort_field=1&tid=0&with_current=false' +
-      (mid ? '&otype=mid&_user_mid=true&mid=' + encodeURIComponent(mid) : '');
-    const j = await fetchJsonAuto(u);
-    total = (j.data && j.data.media_count) || 0;
-    const ms = (j.data && j.data.media_list) || [];
-    if (ms.length === 0) break;
-    for (const it of ms) items.push({ title: (it.title || '').replace(/<[^>]*>/g, ''), author: (it.up_name || it.upper && it.upper.name || '').toString(), bvid: it.bvid || '', aid: it.aid || 0 });
-    if (items.length >= total) break;
-    pn++;
-    if (pn > 50) break; // 安全上限 1000 首
-  }
-  return items;
-}
-
-async function fetchFavFolderItems(fid, mid) {
-  const items = [];
-  let pn = 1, ps = 20, total = -1;
-  while (total < 0 || items.length < total) {
-    const u = 'https://api.bilibili.com/x/v3/fav/resource/list?media_id=' + encodeURIComponent(fid) +
-      '&pn=' + pn + '&ps=' + ps + '&keyword=&order=mtime&type=0&tid=0&platform=web' + (mid ? '&mid=' + encodeURIComponent(mid) : '');
-    const j = await fetchJsonAuto(u);
-    total = (j.data && j.data.info && j.data.info.media_count) || 0;
-    const ms = (j.data && j.data.medias) || [];
-    if (ms.length === 0) break;
-    for (const it of ms) items.push({ title: (it.title || '').replace(/<[^>]*>/g, ''), author: (it.upper && it.upper.name || '').toString(), bvid: it.bvid || '', aid: it.id || 0 });
-    if (items.length >= total) break;
-    pn++;
-    if (pn > 50) break;
-  }
-  return items;
-}
-
-async function fetchPlaylistFromUrl(rawInput) {
-  let target = parseBiliUrl(rawInput);
-  if (!target) throw new Error('无法识别该链接，请确认是 bilibili.com 或 b23.tv 的歌单/收藏夹地址');
-  if (target.kind === 'redirect') {
-    const real = await resolveShortUrl(target.url);
-    target = parseBiliUrl(real);
-    if (!target || target.kind === 'redirect' || target.kind === 'unknown') throw new Error('短链接解析后不是有效的歌单地址: ' + real.slice(0, 80));
-  }
-  if (target.kind === 'medialist') {
-    const items = await fetchMedialistItems(target.sid, target.mid);
-    if (!items.length) throw new Error('歌单为空或未找到内容');
-    return { sourceType: 'medialist', id: target.sid, items: items };
-  }
-  if (target.kind === 'favfolder') {
-    const items = await fetchFavFolderItems(target.fid, target.mid);
-    if (!items.length) throw new Error('收藏夹为空或未找到内容');
-    return { sourceType: 'favfolder', id: target.fid, items: items };
-  }
-  if (target.kind === 'space') {
-    const u = 'https://api.bilibili.com/x/v2/medialist/user/profile?show_face_collect_operation=0&up_mute_like_collection=0&mid=' + encodeURIComponent(target.mid);
-    const j = await fetchJsonAuto(u);
-    const sc = j.data && j.data.season_list && j.data.season_list[0];
-    if (!sc) throw new Error('该用户没有公开的歌单');
-    const items = await fetchMedialistItems(String(sc.meta.id), target.mid);
-    return { sourceType: 'medialist', id: String(sc.meta.id), name: sc.meta.name, items: items };
-  }
-  throw new Error('暂不支持该类型的链接，请使用歌单(/medialist/...)、收藏夹(?fid=...)或 UP 主空间页地址');
-}
-
-// ============================================================
-// 国内主流音乐平台歌单解析（网易云 / QQ音乐 / 汽水 / 酷狗 / 酷我 / 咪咕）
-// 均为游客可读的公开接口；跨域时自动经由 CORS 代理通道访问。
-// 解析结果为「歌曲名 + 歌手」文本任务，交由 B 站搜索匹配（可叠加播放量/收藏数筛选）。
-// ============================================================
-const PLATFORM_DEFS = [
-  { key: 'netease',   name: '网易云音乐', hosts: ['music.163.com', 'music.163.com.163'      ], re: null },
-  { key: 'qqmusic',   name: 'QQ音乐',     hosts: ['y.qq.com', 'music.qq.com', 'i.music.y.qq.com'], re: null },
-  { key: 'qishui',    name: '汽水音乐',   hosts: ['qishui.music', 'www.qishui.music', 'qishui.douyin.com', 'www.qishui.douyin.com'], re: null },
-  { key: 'kugou',     name: '酷狗音乐',   hosts: ['kugou.com', 'www.kugou.com', 'm.kugou.com', 'songlist.kugou.com'], re: null },
-  { key: 'kuwo',      name: '酷我音乐',   hosts: ['kuwo.cn', 'www.kuwo.cn', 'y.kuwo.cn'], re: null },
-  { key: 'migu',      name: '咪咕音乐',   hosts: ['migu.cn', 'music.migu.cn', 'aifantv.migu.cn'], re: null },
-];
-
-function detectMusicPlatform(urlStr) {
-  let u; try { u = new URL(urlStr); } catch { return null; }
-  const host = u.hostname.replace(/^m\./, '').toLowerCase();
-  for (const p of PLATFORM_DEFS) {
-    if (p.hosts.some(h => host === h || host.endsWith('.' + h))) return p;
-  }
-  return null;
-}
-
-function extractFirstUrl(text) {
-  const m = String(text || '').match(/https?:\/\/[^"'<>\s\\]+/i);
-  return m ? m[0] : null;
-}
-
-// ---- 网易云音乐 ----
-// 实测（2026-11-28，歌单 id=7519761600）：
-//   /api/playlist/detail        → code 20001（已废弃，旧代码用的就是这个，必然失败）
-//   /api/v3/playlist/detail     → code 200，但 tracks 只返回 6 条（限流），trackCount=160
-//   /api/v3/song/detail?c=[..]  → code 200，200 首一次请求全量返回（GET 比 POST 稳，POST 会被拦）
-// 所以策略：v3 拿 trackIds → GET song/detail 批量补捞 → 分片 200 首/次
-const NE_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36';
-
-async function fetchNeteasePlaylist(inputUrl) {
-  let id = null;
-  const hashId = inputUrl.match(/[?&#]id=(\d+)/i) || inputUrl.match(/playlist\/(\d+)/i);
-  if (hashId) id = hashId[1];
-  if (!id) {
-    // 短链 music.163.com/song/... 之类先展开
-    const real = await resolveShortUrlGeneric(inputUrl);
-    const h = real.match(/[?&#]id=(\d+)/i) || real.match(/playlist\/(\d+)/i);
-    if (h) id = h[1];
-  }
-  if (!id) throw new Error('未能从链接中提取网易云歌单ID（应包含 playlist/xxxxx 或 ?id=xxxxx）');
-
-  // ① v3 拿歌单元信息 + 完整 trackIds（旧代码的 /api/playlist/detail 已返回 20001）
-  const detailApi = 'https://music.163.com/api/v3/playlist/detail?id=' + encodeURIComponent(id) + '&n=1000';
-  const text = await fetchTextAuto(detailApi);
-  let j; try { j = JSON.parse(text); } catch { throw new Error('网易云接口返回非JSON（可能触发风控），可稍后重试或用TXT导入'); }
-  const pl = j.result || j.playlist;
-  if (!pl || !(pl.trackIds || pl.tracks)) {
-    throw new Error('网易云歌单不存在、为私密歌单或已被删除 (code=' + (j.code || '?') + ')');
-  }
-  const name = pl.name || ('网易云歌单' + id);
-  const ids = Array.isArray(pl.trackIds) ? pl.trackIds.map(t => t.id) : (pl.tracks || []).map(t => t.id);
-
-  // ② tracks 不足时，用 trackIds 经 /api/v3/song/detail 批量补捞；200 首/片
-  let tracks = pl.tracks || [];
-  if (tracks.length < ids.length && ids.length) {
-    const byId = new Map();
-    tracks.forEach(t => byId.set(t.id, t));
-    const CHUNK = 200;
-    for (let i = 0; i < ids.length; i += CHUNK) {
-      const slice = ids.slice(i, i + CHUNK).filter(x => !byId.has(x)).map(x => ({ id: x }));
-      if (!slice.length) continue;
-      const c = encodeURIComponent(JSON.stringify(slice)).replace(/%20/g, '+');
-      const sdUrl = 'https://music.163.com/api/v3/song/detail?c=' + c;
-      try {
-        // 网易云成功码是 200 而非 B 站的 0，不能复用 fetchJsonAuto
-        let sd = null;
-        try {
-          const r = await fetch(sdUrl, { credentials: 'omit', signal: AbortSignal.timeout(15000) });
-          if (r.ok) sd = JSON.parse(await r.text());
-        } catch { /* 直连失败走代理 */ }
-        if (!sd) {
-          const t = await fetchViaProxy(sdUrl);
-          sd = JSON.parse(t);
-        }
-        if (sd && Array.isArray(sd.songs)) sd.songs.forEach(s => byId.set(s.id, s));
-      } catch (e) {
-        // 单片失败不阻断整单，继续捞后续分片（搜索结果会少几首，用户可在步骤2编辑）
-        if (i === 0 && byId.size === 0) throw new Error('网易云歌曲详情获取失败: ' + e.message);
-      }
-    }
-    tracks = ids.map(x => byId.get(x)).filter(Boolean);
-  }
-  if (!tracks.length) throw new Error('网易云歌单解析结果为空 (id=' + id + ')');
-  const items = [];
-  for (const t of tracks) {
-    const title = (t.name || '').trim();
-    if (!title) continue;
-    const author = (t.ar || t.artists || []).map(a => a.name).filter(Boolean).join(' / ');
-    items.push({ title, author, bvid: '', aid: 0 });
-  }
-  if (!items.length) throw new Error('网易云歌单为空或内容需VIP/本地权限');
-  return { sourceType: 'netease', id: String(id), name: name, platform: '网易云音乐', items };
-}
-
-// QQ音乐页面SSR兜底：从 https://y.qq.com/n/ryqq/playlist/<id> 渲染HTML中提取歌曲列表
-async function fetchQQMusicViaPageHtml(mid) {
-  const html = await fetchTextAuto('https://y.qq.com/n/ryqq/playlist/' + encodeURIComponent(mid));
-  const items = [];
-  // 结构: songlist__songname_txt"><a title="歌名" ...> ... songlist__artist"><a class="playlist__author" title="歌手"
-  const re = /songlist__songname_txt"><a title="([^"]{1,120})"[\s\S]{0,600}?songlist__artist"><a class="playlist__author" title="([^"]*)"/g;
-  let m;
-  while ((m = re.exec(html)) !== null) {
-    const title = m[1].replace(/&amp;/g, '&').replace(/&quot;/g, '"').trim();
-    const author = m[2].replace(/&amp;/g, '&').trim().replace(/\s+/g, ' ');
-    if (title && !/^(歌曲|歌手|专辑|时长)$/.test(title)) items.push({ title, author, bvid: '', aid: 0 });
-  }
-  return items;
-}
-
-// ---- QQ音乐 ----
-async function fetchQQMusicPlaylist(inputUrl) {
-  let mid = null;
-  const m2 = inputUrl.match(/playlist\/([\w-]+)/i);          // .../playlist/7841876543（优先，避免误取 ?id= 的其他值）
-  const m1 = inputUrl.match(/[?&#]id=([\w-]+)/i);            // y.qq.com/n/ryqq/playlist?id=xxx
-  if (m2) mid = m2[1]; else if (m1) mid = m1[1];
-  if (!mid) {
-    const real = await resolveShortUrlGeneric(inputUrl);
-    const mm = real.match(/playlist\/([\w-]+)/i) || real.match(/[?&#]id=([\w-]+)/i);
-    if (mm) mid = mm[1];
-  }
-  if (!mid) throw new Error('未能从链接中提取QQ音乐歌单ID（应包含 playlist/xxxx 或 ?id=xxxx）');
-  const api = 'https://c.y.qq.com/qzone/fcg-bin/fcg_ucc_getcdinfo_byids_cp.fcg?type=1&json=1&utf8=1&onlysong=0&disstid=' +
-    encodeURIComponent(mid) + '&format=json&g_tk=5381&loginUin=0&hostUin=0&notice=0&platform=yqq&needNewCode=0';
-  let name = 'QQ音乐歌单' + mid, items = [];
-  let apiErr = null;
-  try {
-    // 实测：缺 Referer 时返回 {"code":0,"subcode":1,"msg":"invalid referer"}
-    let j = await fetchJsonWithRef(api, 'https://y.qq.com/');
-    if (j && j.msg === 'invalid referer') {
-      // 直连带不上 Referer（file:// 场景）→ 退回通用通道
-      j = JSON.parse(await fetchViaProxy(api));
-    }
-    const dl = (j && j.cdlist) || [];
-    if (dl.length && dl[0].tracklist) {
-      const d0 = dl[0];
-      name = d0.dissname || name;
-      for (const t of (d0.tracklist || [])) {
-        const title = (t.songname || '').trim();
-        if (!title) continue;
-        const author = (t.singer || []).map(s => s.name).filter(Boolean).join(' / ');
-        items.push({ title, author, bvid: '', aid: 0 });
-      }
-    }
-  } catch (e) { apiErr = e; }
-  if (!items.length) {
-    // 接口失败/风控 → 页面SSR兜底
-    try { items = await fetchQQMusicViaPageHtml(mid); } catch {}
-  }
-  if (!items.length) throw new Error('QQ音乐歌单不存在、为私密歌单，或平台风控无法抓取（可稍后重试或用TXT导入）' +
-    (apiErr ? ' [接口异常: ' + apiErr.message + ']' : ''));
-  return { sourceType: 'qqmusic', id: String(mid), name, platform: 'QQ音乐', items };
-}
-
-// ---- 汽水音乐（抖音音乐）----
-async function fetchQishuiPlaylist(inputUrl) {
-  // 歌单链接形如 https://qishui.douyin.com/qswl?...&collection_id=7xxxxxxxx 或含 modal_id/share_id
-  let cid = null;
-  const candidates = [inputUrl];
-  const mCid = inputUrl.match(/(?:collection_id|cid|playlist_id)=(\d{10,})/i);
-  if (!mCid) {
-    try { candidates.push(await resolveShortUrlGeneric(inputUrl)); } catch {}
-  }
-  for (const c of candidates) {
-    const mm = c.match(/(?:collection_id|cid|playlist_id|modal_id)=(\d{10,})/i);
-    if (mm) { cid = mm[1]; break; }
-  }
-  if (!cid) throw new Error('未能识别汽水音乐歌单ID（请复制App内「复制链接」的完整地址，需包含 collection_id=...）');
-  const api = 'https://www.qishui.douyin.com/api/collection/detail?collection_id=' + encodeURIComponent(cid);
-  let j = null;
-  try { j = JSON.parse(await fetchTextAuto(api)); } catch {}
-  if (!j || !j.data) {
-    // 备用：分享页内嵌 JSON
-    const html = await fetchTextAuto(candidates[candidates.length - 1]);
-    const jm = html.match(/"trackList"\s*:\s*(\[[^\]]*\])/i) || html.match(/window\.__INITIAL_STATE__\s*=\s*(\{.*?\});/s);
-    if (jm) { try { j = { data: JSON.parse(jm[1]) }; } catch {} }
-  }
-  if (!j || !j.data) throw new Error('汽水音乐歌单获取失败（该平台的Web接口不稳定，建议改用TXT导出导入）');
-  const list = j.data.track_list || j.data.trackList || j.data.list || [];
-  const items = [];
-  for (const t of list) {
-    const title = ((t.title || t.name || (t.track && t.track.title) || '') + '').trim();
-    if (!title) continue;
-    const author = ((t.author || t.singer || (t.track && t.track.author) || '') + '').toString().replace(/^\[|\]$/g, '');
-    items.push({ title, author, bvid: '', aid: 0 });
-  }
-  if (!items.length) throw new Error('汽水音乐歌单为空');
-  return { sourceType: 'qishui', id: cid, name: (j.data.title || '汽水音乐歌单'), platform: '汽水音乐', items };
-}
-
-// ---- 酷狗音乐 ----
-async function fetchKugouViaPageHtml(sid) {
-  // 歌单页 SSR：https://www.kugou.com/songlist/<sid>/ （部分歌单可游客渲染）
-  const urls = ['https://www.kugou.com/songlist/' + encodeURIComponent(sid) + '/', 'http://m.kugou.com/kgshare/webapp/share.html?specialid=' + encodeURIComponent(sid)];
-  for (const u of urls) {
-    try {
-      const html = await fetchTextAuto(u);
-      const items = [];
-      let m;
-      const re1 = /"filename":"([^"]+)"[^{}]*?"singername":"([^"]*)"/g;   // 内嵌JSON
-      while ((m = re1.exec(html)) !== null) {
-        const raw = decodeURIComponent(m[1].replace(/\\u([\da-f]{4})/gi, (x,g)=>String.fromCharCode(parseInt(g,16))));
-        const title = raw.split('-').slice(1).join('-').trim() || raw.trim();
-        const author = decodeURIComponent(m[2].replace(/\\u([\da-f]{4})/gi, (x,g)=>String.fromCharCode(parseInt(g,16))));
-        if (title) items.push({ title, author, bvid: '', aid: 0 });
-      }
-      if (!items.length) {
-        const re2 = /title="([^"]{1,80})"[^>]*>\s*<\/a>[\s\S]{0,200}?singer/i; void re2; // (结构兜底见上)
-      }
-      if (items.length) return items;
-    } catch {}
-  }
-  return [];
-}
-
-async function fetchKugouPlaylist(inputUrl) {
-  let sid = inputUrl.match(/specialid[=_](\d+)/i) || inputUrl.match(/plat\/comment\/(\d+)/i) || inputUrl.match(/global_specialid=(\d+)/i) || inputUrl.match(/songlist\/(?:gkc_|gc_)?(\d+)/i);
-  if (!sid) {
-    try {
-      const real = await resolveShortUrlGeneric(inputUrl);
-      sid = real.match(/specialid[=_](\d+)/i) || real.match(/global_specialid=(\d+)/i) || real.match(/songlist\/(?:gkc_|gc_)?(\d+)/i);
-    } catch {}
-  }
-  if (!sid) throw new Error('未能识别酷狗歌单ID（链接应包含 specialid=xxxxx 或 songlist/xxxx）');
-  // 实测（2026-11-28，特殊ID 1182612 / 1361333 / 2725725 / gckd777453266）：
-  //   msearch.kugou.com/clientuser/plist.php  → 12 字节 "helo world!"（已废弃）
-  //   www.kugou.com/songlist/<id>/            → 16643 字节「网址可能不正确」错误页（无 Cookie 一律如此）
-  //   m.kugou.com/plist/index/<id>.json       → 10KB SPA 空壳 HTML（JS 渲染，无服务端数据）
-  // 结论：游客态下酷狗无可用服务端接口，只能给出明确诊断
-  let items = [];
-  try {
-    const text = await fetchTextAuto('https://msearch.kugou.com/clientuser/plist.php?specialid[]=' + encodeURIComponent(sid[1]));
-    if (text && text.trim() !== 'helo world!') {
-      const j = JSON.parse(text);
-      const info = j[sid[1]] || j[String(sid[1])] || Object.values(j)[0];
-      const list = (info && (info.list || info.songs)) || [];
-      for (const t of list) {
-        const title = (t.songname || t.filename || '').split('-').pop().trim() || (t.song_name || '').trim();
-        const author = (t.singername || t.author_name || '').trim();
-        if (title) items.push({ title, author, bvid: '', aid: 0 });
-      }
-    }
-  } catch {}
-  if (!items.length) items = await fetchKugouViaPageHtml(sid[1]);
-  if (!items.length) throw new Error('酷狗歌单获取失败（实测该平台游客态下三个服务端接口均已失效：plist.php 返回 "helo world!"、歌单页返回错误页、移动端为 SPA 空壳）。请改用 TXT 导出导入。');
-  return { sourceType: 'kugou', id: sid[1], name: '酷狗歌单' + sid[1], platform: '酷狗音乐', items };
-}
-
-// ---- 酷我音乐 ----
-async function fetchKuwoPlaylist(inputUrl) {
-  let rid = inputUrl.match(/rid=(\d+)/i) || inputUrl.match(/kuwo\.cn\/playlist_details[^/]*?(\d{6,})/i) || inputUrl.match(/playlists\/(\d+)/i);
-  if (!rid) {
-    try { const real = await resolveShortUrlGeneric(inputUrl); rid = real.match(/rid=(\d+)/i) || real.match(/(\d{6,})/); } catch {}
-  }
-  if (!rid) throw new Error('未能识别酷我歌单ID（链接应包含 rid=xxxxx）');
-  // 实测（2026-11-28，rid=1792803823）：http:// 会 301，改 https 后返回
-  //   {"success":false,"message":"The request is illegal!"} — 该接口需 csrf/kw_token Cookie
-  // 移动端 mobileservice.kuwo.cn/player/getPlaylistSongs 超时。游客态无可用的酷我接口。
-  const api = 'https://www.kuwo.cn/api/www/playlist/playListInfo?rid=' + encodeURIComponent(rid[1]) + '&pn=1&ps=300&httpsStatus=1';
-  let items = [], name = '酷我歌单' + rid[1], apiErr = null;
-  try {
-    const j = JSON.parse(await fetchTextAuto(api));
-    if (j.success === false) { apiErr = j.message; }
-    else {
-      const pl = j.data && j.data.plist;
-      name = (j.data && j.data.name) || name;
-      for (const t of (pl || [])) {
-        const title = (t.name || '').trim();
-        if (title) items.push({ title, author: (t.artist || '').trim(), bvid: '', aid: 0 });
-      }
-    }
-  } catch (e) { apiErr = e.message; }
-  if (!items.length) {
-    // 旧版接口兜底
-    try {
-      const text = await fetchTextAuto('https://mobileservice.kuwo.cn/player/getPlaylistSongs?pid=' + encodeURIComponent(rid[1]));
-      const rows = String(text).match(/"name":"([^"]+)"[^}]*?"artist":"([^"]*)"/g) || [];
-      for (const r of rows) {
-        const ms = r.match(/"name":"([^"]*)"[\s\S]*?"artist":"([^"]*)"/);
-        if (ms) items.push({ title: ms[1], author: ms[2], bvid: '', aid: 0 });
-      }
-    } catch {}
-  }
-  if (!items.length) throw new Error('酷我歌单获取失败（实测游客态被拒: ' + (apiErr || '接口不可用') + '）。该平台接口需登录 Cookie，请改用 TXT 导出导入。');
-  return { sourceType: 'kuwo', id: rid[1], name, platform: '酷我音乐', items };
-}
-
-// ---- 咪咕音乐 ----
-// 实测（2026-11-28，歌单 id=196418283）：
-//   旧端点 m.music.migu.cn/migumusic/h5/playlist/songs → 301 Moved Permanently（已废弃）
-//   可用端点 app.c.nf.migu.cn/MIGUM2.0/v1.0/user/queryMusicListSongs.do
-//     → {"code":"000000","info":"success","totalCount":11,"list":[...]}
-//     → 歌曲字段 songName，歌手字段 singerName（多人以 | 分隔）
-async function fetchMiguPlaylist(inputUrl) {
-  let cid = inputUrl.match(/(?:columnId|playlistId|albumId|musicListId)=([\w]+)/i) || inputUrl.match(/collect\/([\w]+)/i);
-  if (!cid) {
-    try { const real = await resolveShortUrlGeneric(inputUrl); cid = real.match(/(?:columnId|playlistId|albumId|musicListId)=([\w]+)/i) || real.match(/collect\/([\w]+)/i); } catch {}
-  }
-  if (!cid) throw new Error('未能识别咪咕歌单ID（链接应包含 columnId=... 或歌单页地址）');
-  const api = 'https://app.c.nf.migu.cn/MIGUM2.0/v1.0/user/queryMusicListSongs.do?musicListId=' +
-    encodeURIComponent(cid[1]) + '&pageNo=1&pageSize=200';
-  let j = null;
-  try { j = JSON.parse(await fetchTextAuto(api)); } catch (e) {
-    throw new Error('咪咕歌单获取失败: ' + e.message + '（建议改用TXT导出导入）');
-  }
-  const list = (j && j.list) || [];
-  if (!list.length) {
-    throw new Error('咪咕歌单获取失败或为空 (code=' + (j && j.code || '?') + ', info=' + (j && j.info || '?') + ')');
-  }
-  const items = [];
-  for (const t of list) {
-    const title = (t.songName || t.musicName || t.name || '').trim();
-    if (!title) continue;
-    // 多人歌手以 | 分隔，统一成 " / " 便于后续标题拆分
-    const author = String(t.singerName || t.singer || t.artist || '').split('|').map(s => s.trim()).filter(Boolean).join(' / ');
-    items.push({ title, author, bvid: '', aid: 0 });
-  }
-  if (!items.length) throw new Error('咪咕歌单解析结果为空');
-  return { sourceType: 'migu', id: cid[1], name: '咪咕歌单' + cid[1], platform: '咪咕音乐', items };
-}
-
-const PLATFORM_FETCHERS = {
-  netease: fetchNeteasePlaylist, qqmusic: fetchQQMusicPlaylist, qishui: fetchQishuiPlaylist,
-  kugou: fetchKugouPlaylist, kuwo: fetchKuwoPlaylist, migu: fetchMiguPlaylist,
-};
-
-// 统一入口：自动识别 B站 / 网易云 / QQ音乐 / 汽水 / 酷狗 / 酷我 / 咪咕 链接
-async function fetchPlaylistFromAnyUrl(rawInput) {
-  const urlStr = extractFirstUrl(rawInput);
-  if (!urlStr) throw new Error('未检测到有效链接，请粘贴完整的 http(s) 歌单地址');
-  const bili = parseBiliUrl(urlStr);
-  if (bili) return fetchPlaylistFromUrl(urlStr);
-  const plat = detectMusicPlatform(urlStr);
-  if (plat) {
-    const fn = PLATFORM_FETCHERS[plat.key];
-    return fn(urlStr);
-  }
-  // 未知域名 → 尝试当作短链展开后再识别一轮
-  let real = null;
-  try { real = await resolveShortUrlGeneric(urlStr); } catch {}
-  if (real && real !== urlStr) {
-    const b2 = parseBiliUrl(real);
-    if (b2) return fetchPlaylistFromUrl(real);
-    const p2 = detectMusicPlatform(real);
-    if (p2) return PLATFORM_FETCHERS[p2.key](real);
-  }
-  throw new Error('无法识别该平台链接。当前支持：B站、网易云音乐、QQ音乐、汽水音乐、酷狗、酷我、咪咕');
-}
-
-// ============================================================
-// 内置 Bilibili API 客户端（登录 + 歌单 + 搜索 + 收藏）
-// 依赖: md5 (由 build 注入), fetchJsonAuto, parseBiliUrl 等
-// ============================================================
-const BI_API = 'https://api.bilibili.com';
-
-async function biLoadKeys() {
-  const j = await fetchJsonAuto(BI_API + '/x/web-interface/nav');
-  if (!j.data || !j.data.wbi_img) throw new Error('未获取到 WBI 密钥，请确认账号已登录');
-  const img_url = j.data.wbi_img.img_url, sub_url = j.data.wbi_img.sub_key ? j.data.wbi_img.sub_url : j.data.wbi_img.sub_url;
-  BI_KEYS = {
-    img_key: img_url.substring(img_url.lastIndexOf('/') + 1, img_url.lastIndexOf('.')),
-    sub_key: sub_url.substring(sub_url.lastIndexOf('/') + 1, sub_url.lastIndexOf('.')),
-  };
-  return BI_KEYS;
-}
-let BI_KEYS = null;
-
-function biMixinKey(orig) {
-  const TAB = [46,47,18,2,53,8,23,32,15,50,10,31,58,3,45,35,27,43,5,49,33,9,42,19,29,28,14,39,12,38,41,13,37,48,7,16,24,55,40,61,26,17,0,1,60,51,30,4,22,25,54,21,56,59,6,63,57,62,11,36,20,34,44,52];
-  return TAB.map(n => orig[n]).join('').slice(0, 32);
-}
-
-function biEncWbi(params) {
-  const mixin = biMixinKey(BI_KEYS.img_key + BI_KEYS.sub_key);
-  const p = Object.assign({}, params, { wts: Math.round(Date.now() / 1000) });
-  const query = Object.keys(p).sort().map(k => {
-    const v = String(p[k]).replace(/[!'()*]/g, '');
-    return encodeURIComponent(k) + '=' + encodeURIComponent(v);
-  }).join('&');
-  return query + '&w_rid=' + md5(query + mixin);
-}
-
-function biGetCookie(name) {
-  const m = document.cookie.match(new RegExp('(^| )' + name + '=([^;]+)'));
-  return m ? decodeURIComponent(m[2]) : '';
-}
-
-function biSetCookies(str) {
-  // 将登录接口返回的 Set-Cookie 风格字符串写入当前域
-  str.split(/;\s*/).forEach(part => {
-    const kv = part.trim();
-    if (!kv || kv.toLowerCase().startsWith('expires') || kv.toLowerCase().startsWith('max-age')) return;
-    document.cookie = kv + '; path=/; domain=.bilibili.com; secure; samesite=none';
-  });
-}
-
-function biHasLoginCookies() {
-  return !!biGetCookie('SESSDATA') && !!biGetCookie('bili_jct');
-}
-
-async function biEnsureKeys() {
-  if (!BI_KEYS) await biLoadKeys();
-}
-
-async function biApi(path, params, method) {
-  await biEnsureKeys();
-  const qs = biEncWbi(params || {});
-  const url = BI_API + path + (method === 'POST' ? '' : (path.indexOf('?') >= 0 ? '&' : '?') + qs);
-  const opts = { credentials: 'include', signal: AbortSignal.timeout(15000) };
-  if (method === 'POST') {
-    opts.method = 'POST';
-    opts.headers = { 'Content-Type': 'application/x-www-form-urlencoded' };
-    opts.body = qs + (qs ? '&' : '') + 'csrf=' + biGetCookie('bili_jct');
-  }
-  const res = await fetch(url, opts);
-  if (!res.ok) throw new Error('HTTP ' + res.status);
-  return res.json();
-}
-
-// ---------- 登录：二维码 ----------
-async function qrNewTicket() {
-  const j = await biApi('/x/passport-login/web/qrcode/generate', {}, 'GET');
-  if (j.code !== 0) throw new Error('获取二维码失败: ' + j.message);
-  return { url: j.data.url, qrcode_key: j.data.qrcode_key };
-}
-async function qrPoll(qrcode_key) {
-  const j = await biApi('/x/passport-login/web/qrcode/poll?qrcode_key=' + encodeURIComponent(qrcode_key) + '&source=main-fe-header', {}, 'GET');
-  const d = j.data || {};
-  return { code: d.code, message: d.message, refresh_token: d.refresh_token, timestamp: d.timestamp };
-}
-function qrImageSrc(url) {
-  return 'https://api.qrserver.com/v1/create-qr-code/?size=180x180&data=' + encodeURIComponent(url);
-}
-
-// ---------- 登录：短信验证码 ----------
-async function smsSend(captcha, tel) {
-  const j = await biApi('/x/passport-login/send_sms', { captcha: captcha, tel: tel, login_status: 0, source: 'main-fe-header', stat: JSON.stringify({ mode: 0, showtype: 0, dmbar: false }), ext: '', risk_with_code: 0, rec_token: '', data: '' }, 'POST');
-  if (j.code !== 0) throw new Error('发送验证码失败(' + j.code + '): ' + j.message);
-  return j.data || {};
-}
-async function smsConfirm(d) {
-  const j = await biApi('/x/passport-login/login/sms', { captcha_response: d.code, cid: d.cid, csrf: biGetCookie('bili_jct'), login_status: 0, media_id: '', recall_token: '', refresh_token: d.refresh_token || '', source: 'main-fe-header', tel: d.tel, token: d.token }, 'POST');
-  if (j.code !== 0) throw new Error('短信登录失败(' + j.code + '): ' + j.message);
-  return j.data || {};
-}
-
-// ---------- 登录：账号密码 ----------
-async function pwdCaptcha() {
-  const j = await biApi('/x/passport-login/captcha?source=main-fe-header&t=' + Date.now(), {}, 'GET');
-  if (j.code !== 0) throw new Error('获取极验失败: ' + j.message);
-  return j.data || {};
-}
-async function pwdLogin(u, p, gee) {
-  // Web端账密登录：密码需 RSA 加密 + 极验。纯前端无法稳定通过时返回错误码，由 UI 兜底跳转官方页。
-  const params = { source: 'main-fe-header', spade_v2: '', gee_helper: (gee && gee.gee_helper) || '', validate: (gee && gee.validate) || '', rec_token_for_risk: '', t: String(Date.now()), username: u, password: p };
-  const j = await biApi('/x/passport-login/web/login', params, 'POST');
-  return { code: j.code, message: j.message, data: j.data };
-}
-
-// ---------- 收藏夹 ----------
-async function fetchFolders(mid) {
-  const j = await biApi('/x/v3/fav/folder/created/list-all?up_mid=' + encodeURIComponent(mid) + '&jsonp=jsonp', {}, 'GET');
-  if (j.code !== 0) throw new Error('获取收藏夹列表失败: ' + j.message);
-  return (j.data && j.data.list) || [];
-}
-
-// ---------- 视频详情 ----------
-async function fetchVideoDetail(bvid, aid) {
-  const params = bvid ? { bvid: bvid } : { aid: aid };
-  const j = await biApi('/x/web-interface/view', params, 'GET');
-  if (j.code !== 0) throw new Error('view失败:' + j.message);
-  const d = j.data;
-  return { aid: d.aid, bvid: d.bvid, title: d.title, author: (d.owner && d.owner.name) || '', play: d.stat ? d.stat.view : 0, fav: d.stat ? d.stat.favorite : 0, like: d.stat ? d.stat.like : 0, duration: d.duration };
-}
-
-// ---------- 搜索候选 ----------
-async function searchCandidates(keyword, page) {
-  const j = await biApi('/x/web-interface/wbi/search/type', { search_type: 'video', keyword: keyword, page: page || 1, page_size: 20 }, 'GET');
-  if (j.code !== 0) throw new Error('搜索API错误(' + j.code + '): ' + j.message);
-  const rs = (j.data && j.data.result) || [];
-  return rs.map(v => ({ aid: v.id || v.aid, bvid: v.bvid, title: (v.title || '').replace(/<[^>]+>/g, ''), author: (v.author || '').replace(/<[^>]+>/g, ''), play: parseInt(String(v.play_num || v.plays || 0).replace(/\D/g, '')) || 0, date: v.pubdate || 0 }));
-}
-
-// ---------- 收藏 ----------
-async function addFavorite(aid, folderId) {
-  const j = await biApi('/x/v3/fav/resource/deal', { rid: aid, type: 2, add_media_ids: String(folderId), del_media_ids: '', platform: 'web', csrf: biGetCookie('bili_jct') }, 'POST');
-  return j;
-}
-
-// ============================================================
-// 筛选 + 候选选择 + 任务执行引擎（内置模式 & 脚本模式共用）
-// ============================================================
-function fmtW(n) { n = Number(n) || 0; return n >= 10000 ? (n / 10000).toFixed(1) + '万' : String(n); }
-
-function sleep(ms) { return new Promise(r => setTimeout(r, Math.max(0, ms | 0))); }
-
-function passesFilter(v, f) {
-  if (f.minPlay && v.play < f.minPlay) return false;
-  if (f.minFav && v.fav < f.minFav) return false;
-  if (f.minLike && v.like < f.minLike) return false;
-  if (f.maxDuration && v.duration > f.maxDuration) return false;
-  if (f.upMatch) {
-    const kw = String(f.upMatch).trim().toLowerCase();
-    if (kw && !String(v.author || '').toLowerCase().includes(kw)) return false;
-  }
-  return true;
-}
-
-function scoreVideo(v, f) {
-  let s = 0;
-  s += Math.log10(1 + (v.play || 0)) * (f.wPlay != null ? f.wPlay : 2.0);
-  s += Math.log10(1 + (v.fav || 0)) * (f.wFav != null ? f.wFav : 2.5);
-  s += Math.log10(1 + (v.like || 0)) * (f.wLike != null ? f.wLike : 1.5);
-  if (f.preferShort && v.duration > 0 && v.duration <= 600) s += 1.5;
-  return s;
-}
-
-function pickBest(cands, videoStats, f) {
-  const pool = cands.map(c => Object.assign({}, c, videoStats[c.aid] || {}));
-  const ok = pool.filter(v => passesFilter(v, f));
-  const use = ok.length ? ok : (f.strict ? [] : pool.filter(v => !f._anyFilter || passesFilter(v, f)));
-  if (!use.length) return null;
-  use.sort((a, b) => scoreVideo(b, f) - scoreVideo(a, f));
-  return use[0];
-}
-
-async function runTask(task, cfg, log, isCancelled) {
-  const term = task.term;
-  const f = cfg.filters || {};
-  let chosen = null;
-  if (task.exact && task.exact.bvid) {
-    try {
-      const d = await fetchVideoDetail(task.exact.bvid, task.exact.aid);
-      if (!cfg.filtersEnabled || passesFilter(d, f)) chosen = d;
-      else { log('跳过「' + term + '」：精确视频不满足筛选条件', 'warn'); return { status: 'filtered' }; }
-    } catch (e) { log('无法获取视频信息 ' + task.exact.bvid + ': ' + e.message, 'err'); return { status: 'error' }; }
-  } else {
-    const keyword = f.upPrefix && task.author ? (term + ' ' + task.author) : term;
-    const pages = f.searchPages || 1;
-    let cands = [];
-    for (let pg = 1; pg <= pages; pg++) {
-      const rs = await searchCandidates(keyword, pg);
-      cands = cands.concat(rs);
-      if (rs.length < 20) break;
-    }
-    if (!cands.length) { log('未找到结果：' + term, 'warn'); return { status: 'notfound' }; }
-    const videoStats = {};
-    if (cfg.filtersEnabled && (f.minPlay || f.minFav || f.minLike || f.maxDuration || f.upMatch)) {
-      const top = cands.slice(0, f.detailCount || 5);
-      for (const c of top) {
-        try { videoStats[c.aid] = await fetchVideoDetail(c.bvid, c.aid); } catch (e) { }
-        await sleep(cfg.interval / 2);
-      }
-    }
-    chosen = pickBest(cands, videoStats, f);
-    if (!chosen) { log('所有候选均被筛掉：' + term, 'warn'); return { status: 'filtered' }; }
-  }
-  if (isCancelled && isCancelled()) return { status: 'cancelled' };
-  const res = await addFavorite(chosen.aid, cfg.folderId);
-  if (res.code === 0) { log('✅ 「' + term + '」→ [' + chosen.bvid + '] ' + String(chosen.title).slice(0, 24), 'ok'); return { status: 'done', video: chosen }; }
-  if (res.code === 11007 || res.code === 11008 || res.code === 11201) { log('⚠️ 「' + term + '」已在收藏夹中', 'warn'); return { status: 'exists' }; }
-  log('❌ 收藏失败「' + term + '」code=' + res.code + ': ' + res.message, 'err');
-  return { status: 'error' };
-}
-
-async function executeTasks(tasks, cfg, log, setProgress, isCancelled) {
-  const seen = new Set();
-  const stats = { done: 0, exists: 0, fail: 0, skip: 0, filtered: 0, notfound: 0 };
-  const enabled = tasks.filter(t => t.enabled !== false);
-  for (let i = 0; i < enabled.length; i++) {
-    if (isCancelled && isCancelled()) { log('⏹ 已停止，完成 ' + stats.done + ' 项', 'warn'); break; }
-    const t = enabled[i];
-    log('[' + (i + 1) + '/' + enabled.length + '] 🔍 ' + t.term);
-    try {
-      const r = await runTask(t, cfg, log, isCancelled);
-      if (r.status === 'done') {
-        const key = r.video && r.video.aid;
-        if (cfg.dedupe && seen.has(key)) { log('重复目标已跳过 (aid=' + key + ')', 'debug'); stats.skip++; }
-        else { seen.add(key); stats.done++; }
-      } else if (r.status === 'exists') stats.exists++;
-      else if (r.status === 'filtered') stats.filtered++;
-      else if (r.status === 'notfound') stats.notfound++;
-      else if (r.status === 'cancelled') break;
-      else stats.fail++;
-    } catch (e) { log('异常：' + e.message, 'err'); stats.fail++; }
-    setProgress(i + 1, enabled.length);
-    await sleep(cfg.interval);
-  }
-  log('🎉 任务结束 — 成功:' + stats.done + ' 已存在:' + (stats.exists + stats.skip) + ' 被筛掉:' + stats.filtered + ' 未找到:' + stats.notfound + ' 失败:' + stats.fail, 'ok');
-  return stats;
-}
-
-// ============================================================
 // 浏览器控制台脚本生成器（备用模式，支持筛选与精确链接）
 // 注意: 本函数内部模板使用字符串拼接，避免嵌套反引号问题
 // ============================================================
@@ -1435,6 +590,7 @@ function generateBilibiliScript(tasks, opts) {
   L.push('    var FILTERS = ' + filtersJson + '; // minPlay/minFav/minLike/maxDuration/upMatch/strict/searchPages/detailCount/wPlay/wFav/wLike/preferShort/upPrefix');
   L.push('    var INTERVAL = ' + interval + ';');
   L.push('    var DEDUPE = ' + dedupe + ';');
+  L.push('    var FOLDER_PREF = ' + JSON.stringify(String(opts.folderPref || '').trim()) + '; // 目标收藏夹名称，运行时自动匹配');
   L.push('');
   L.push('    var createLogger = function() {');
   L.push("        var old = document.getElementById('bili-helper-log'); if (old) old.remove();");
@@ -1493,25 +649,50 @@ function generateBilibiliScript(tasks, opts) {
   L.push('');
   L.push('    try {');
   L.push("        log('🚀 初始化脚本...');");
+  L.push('        // 登录检查：已登录直接继续；未登录打开官方登录页，等登录完成后自动继续');
+  L.push('        async function getNav() {');
+  L.push("            return (await fetch('https://api.bilibili.com/x/web-interface/nav', { credentials: 'include' })).json();");
+  L.push('        }');
+  L.push('        var nav = await getNav();');
+  L.push('        if (!nav.data || !nav.data.isLogin) {');
+  L.push("            log('⚠️ 当前浏览器未登录 B站，正在打开官方登录页...', 'warn');");
+  L.push("            window.open('https://passport.bilibili.com/login', '_blank');");
+  L.push("            for (var wait = 0; wait < 180; wait++) {");
+  L.push('                await sleep(2000);');
+  L.push('                try { nav = await getNav(); } catch(e) {}');
+  L.push('                if (nav && nav.data && nav.data.isLogin) { log(\'✅ 登录完成，继续自动化\', \'success\'); break; }');
+  L.push("                if (wait % 15 === 14) log('⏳ 等待登录中... (' + (wait+1) + 's)', 'debug');");
+  L.push('            }');
+  L.push('            if (!nav.data || !nav.data.isLogin) { log(\'💥 6分钟内未检测到登录，脚本停止\', \'error\'); return; }');
+  L.push('        }');
+  L.push("        log('✅ 已登录：' + (nav.data.uname||'B站用户') + ' (UID ' + nav.data.mid + ')', 'success');");
   L.push('        var keys = await getWbiKeys();');
   L.push("        log('✅ Wbi 密钥获取成功');");
   L.push("        var csrf = getCookie('bili_jct');");
   L.push("        if (!csrf) { log('💥 未找到 CSRF Token (请先登录)', 'error'); return; }");
-  L.push("        var userId = getCookie('DedeUserID');");
+  L.push("        var userId = getCookie('DedeUserID') || String(nav.data.mid || '');");
   L.push("        if (!userId) { log('💥 无法获取 User ID (请先登录)', 'error'); return; }");
   L.push('');
   L.push("        log('📂 获取收藏夹列表...');");
   L.push("        var folderRes = await fetch('https://api.bilibili.com/x/v3/fav/folder/created/list-all?up_mid=' + userId + '&jsonp=jsonp', { credentials: 'include' });");
   L.push('        var folderJson = await folderRes.json();');
   L.push("        if (folderJson.code !== 0) throw new Error('获取收藏夹失败: ' + folderJson.message);");
-  L.push('        var list = folderJson.data.list || [];');
+  L.push('        var list = folderJson.data.list || []');
   L.push("        if (!list.length) throw new Error('未找到任何收藏夹');");
-  L.push("        var msg = '请找到目标收藏夹的【数字ID】，输入下方框中：\\n';");
-  L.push("        list.forEach(function(f){ msg += '[' + f.id + '] ' + f.title + ' (' + f.media_count + '个内容)\\n'; });");
-  L.push("        var targetId = prompt(msg, list[0] ? list[0].id : '');");
-  L.push("        if (!targetId) { log('❌ 用户取消操作', 'warn'); return; }");
-  L.push("        var tf = list.find(function(f){ return String(f.id) === String(targetId); });");
-  L.push("        log('🎯 目标收藏夹: [' + targetId + '] ' + (tf ? tf.title : '未知名称'));");
+  L.push("        list.forEach(function(f){ log('📂 收藏夹 [' + f.id + '] ' + f.title + ' (' + f.media_count + '个内容)'); });");
+  L.push('        // 自动匹配目标收藏夹：优先名称精确匹配 → 包含匹配 → 内容最少（最空）');
+  L.push('        var pref = String(FOLDER_PREF || "").trim();');
+  L.push('        var tf = null;');
+  L.push('        if (pref) {');
+  L.push('            tf = list.find(function(f){ return String(f.title) === pref; })');
+  L.push('            if (!tf) tf = list.find(function(f){ return String(f.title).indexOf(pref) >= 0; });');
+  L.push('            if (!tf) log("⚠️ 未找到名为「" + pref + "」的收藏夹，改用内容最少的收藏夹", "warn");');
+  L.push('        }');
+  L.push('        if (!tf) tf = list.slice().sort(function(a,b){ return (a.media_count||0) - (b.media_count||0); })[0];');
+  L.push('        var targetId = tf.id;');
+  L.push("        log('🎯 目标收藏夹: [' + targetId + '] ' + tf.title + ' (' + tf.media_count + '个内容)');");
+  L.push("        var confirmFolder = confirm('将把 ' + TASKS.length + ' 首歌曲收藏到：\\n[' + tf.id + '] ' + tf.title + ' (' + tf.media_count + '个内容)\\n\\n确定开始吗？');");
+  L.push("        if (!confirmFolder) { log('❌ 用户取消操作', 'warn'); return; }");
   L.push('');
   L.push('        async function viewStat(bvid, aid) {');
   L.push("            var u = bvid ? ('https://api.bilibili.com/x/web-interface/view?bvid=' + bvid) : ('https://api.bilibili.com/x/web-interface/view?aid=' + aid);");
@@ -1590,7 +771,8 @@ function generateBilibiliScript(tasks, opts) {
 const STATUS = { IDLE: 'idle', FETCHING: 'fetching', SUCCESS: 'success', ERROR: 'error', RUNNING: 'running', DONE: 'done' };
 const state = {
   step: 1,                    // 1 导入 2 筛选任务 3 登录与目标 4 一键执行
-  mode: 'url',                // url | txt
+  mode: 'txt',               // txt only: 本工具只做 TXT 识别 + B站自动化导入
+  folderPref: '',            // 目标收藏夹名称偏好（脚本运行时自动匹配）
   urlInput: '',
   rawText: '',
   tasks: [],                  // {term, author, exact:{bvid,aid}|null, enabled}
@@ -1601,16 +783,10 @@ const state = {
   filters: { minPlay: 0, minFav: 0, minLike: 0, maxDuration: 0, upMatch: '', strict: false, searchPages: 1, detailCount: 5, wPlay: 2.0, wFav: 2.5, wLike: 1.5, preferShort: false, upPrefix: false },
   interval: 2000,
   dedupe: true,
-  loginTab: 'qr',             // qr | sms | pwd | cookie
-  login: { qrcode_key: '', qrUrl: '', qrStatus: '', note: '', noteOk: false, noteErr: false },
-  user: null,                 // {mid, name}
-  folders: [], foldersLoading: false, folderErr: '',
-  folderId: '',
   logs: [],
   progress: { done: 0, total: 0 },
   stats: null,
   cancelled: false,
-  showScript: false,
 };
 
 const $ = (sel) => document.querySelector(sel);
@@ -1623,40 +799,13 @@ function addLog(msg, type) {
   if (el) { el.innerHTML = renderLogLines(); el.scrollTop = el.scrollHeight; }
 }
 
-// 从 localStorage 恢复上次 Cookie（凭证有效期约一年）
-function restoreCookie() {
-  try {
-    const saved = JSON.parse(localStorage.getItem('bp_cookie') || 'null');
-    if (!saved || !saved.sessdata) return;
-    if (saved.exp && Date.now() > saved.exp) { localStorage.removeItem('bp_cookie'); return; }
-    if (saved.sessdata) document.cookie = 'SESSDATA=' + encodeURIComponent(saved.sessdata) + '; path=/; domain=.bilibili.com; secure; samesite=lax';
-    if (saved.jct) document.cookie = 'bili_jct=' + encodeURIComponent(saved.jct) + '; path=/; domain=.bilibili.com; secure; samesite=lax';
-    if (saved.uid) document.cookie = 'DedeUserID=' + encodeURIComponent(saved.uid) + '; path=/; domain=.bilibili.com; secure; samesite=lax';
-  } catch (e) { }
-}
-
-function saveCookie(info) {
-  try { localStorage.setItem('bp_cookie', JSON.stringify(Object.assign({ exp: Date.now() + 300 * 86400000 }, info))); } catch (e) { }
-}
-
-async function checkLogin() {
-  const j = await fetchJsonAuto(BI_API + '/x/web-interface/nav');
-  if (j.data && j.data.isLogin) {
-    state.user = { mid: String(j.data.mid), name: j.data.uname };
-    BI_KEYS = null; // 登录后重新获取 WBI 密钥
-    return true;
-  }
-  state.user = null;
-  return false;
-}
-
 // ============================================================
 // Render — Wizard
 // ============================================================
 function render() { appEl.innerHTML = renderApp(); bindEvents(); }
 
 function renderStepsBar() {
-  const steps = ['① 导入歌单', '② 筛选与设置', '③ 登录 & 收藏夹', '④ 一键执行'];
+  const steps = ['① 导入歌单', '② 筛选与设置', '③ 浏览器登录', '④ 一键执行'];
   return '<div class="steps-bar">' + steps.map((s, i) => {
     const n = i + 1;
     const cls = state.step === n ? 'active' : (state.step > n ? 'done' : '');
@@ -1672,7 +821,7 @@ function renderApp() {
           <div class="logo-icon">${icons.music}</div>
           <span class="logo-text">BiliPlaylist</span>
         </div>
-        <div class="header-badge">${icons.refresh} 粘贴链接 · 一键收藏</div>
+        <div class="header-badge">${icons.refresh} 导入 TXT · 一键收藏</div>
       </div>
     </header>
     <div class="main" style="grid-template-columns:1fr;max-width:960px">
@@ -1690,29 +839,27 @@ function renderApp() {
 // ---------- Step 1: 导入 ----------
 function renderStep1() {
   const fetching = state.status === STATUS.FETCHING;
+  const goUrl = state.urlInput.trim() && /^https?:\/\//i.test(state.urlInput.trim())
+    ? state.urlInput.trim()
+    : 'https://music.163.com/';
   return `
     <div class="panel-card">
-      <div class="panel-title">${icons.link} 导入歌单（支持 B站 + 国内主流音乐平台链接）</div>
-      <div class="login-tabs">
-        <span class="login-tab ${state.mode === 'url' ? 'active' : ''}" data-mode="url">🔗 歌单链接</span>
-        <span class="login-tab ${state.mode === 'txt' ? 'active' : ''}" data-mode="txt">📄 TXT 文本</span>
+      <div class="panel-title">${icons.link} 第 1 步：获取歌单 TXT</div>
+      <p style="font-size:13px;color:var(--text-muted);margin:0 0 12px">本工具不抓取第三方歌单页面。请先到 <b>GoMusic</b> 粘贴歌单链接、获取并下载 TXT，再回到这里导入完成 B站收藏。</p>
+      <div class="input-row">
+        <input class="text-input" id="url-input" placeholder="（可选）歌单链接，用于打开 GoMusic 时参考" value="${escapeHtml(state.urlInput)}" />
+        <button class="btn-secondary" style="width:auto;padding:10px 22px;margin:0" id="btn-open-gomusic">${icons.link} 打开 GoMusic 获取 TXT ↗</button>
       </div>
-      ${state.mode === 'url' ? `
-        <label class="field-label">粘贴复制的歌单链接，自动识别平台并解析（无需手动提取ID、无需导出TXT）</label>
-        <div class="input-row">
-          <input class="text-input" id="url-input" placeholder="网易云: music.163.com/playlist?id=... ｜ QQ音乐: y.qq.com/n/ryqq/playlist/... ｜ 汽水: qishui.douyin.com/...collection_id=... ｜ B站/酷狗/酷我/咪咕 亦可" value="${escapeHtml(state.urlInput)}" />
-          <button class="btn-primary" style="width:auto;padding:10px 22px;margin:0" id="btn-fetch" ${fetching ? 'disabled' : ''}>${fetching ? '识别中...' : '识别歌单'}</button>
-        </div>
-        <p style="font-size:12px;color:var(--text-muted);margin-top:10px">已支持：<b>网易云音乐</b>、<b>QQ音乐</b>、<b>汽水音乐</b>、<b>酷狗</b>、<b>酷我</b>、<b>咪咕</b>、B站歌单/收藏夹/UP主空间页、各类短链(自动展开)。跨域受限时自动切换 CORS 代理通道；解析后的「歌曲-歌手」将进入 B 站搜索匹配流程（可叠加播放量/收藏数筛选）。私密/VIP歌单无法直接抓取，请改用TXT导入。</p>
-      ` : `
-        <label class="field-label">粘贴或上传歌单文本（每行一首「歌曲 - 歌手」，自动清洗格式）</label>
-        <textarea class="text-input" id="txt-input" placeholder="夜曲 - 周杰伦&#10;晴天 - 周杰伦&#10;...">${escapeHtml(state.rawText)}</textarea>
-        <div class="input-row">
-          <button class="btn-secondary" id="btn-upload">${icons.upload} 上传TXT文件</button>
-          <input type="file" id="file-input" accept=".txt,.md,.csv" style="display:none" />
-          <button class="btn-primary" style="width:auto;padding:10px 22px;margin:0" id="btn-parse-txt">解析文本</button>
-        </div>
-      `}
+      <p id="gomusic-hint" style="font-size:12px;color:var(--text-muted);margin:8px 0 16px">在 GoMusic 页面粘贴链接 → 点「获取歌单」→「下载 TXT」，然后把文件内容粘到下方。</p>
+
+      <div class="panel-title" style="margin-top:4px">${icons.upload} 第 2 步：导入 TXT 并解析</div>
+      <label class="field-label">粘贴或上传歌单文本（每行一首「歌曲 - 歌手」，自动清洗格式）</label>
+      <textarea class="text-input" id="txt-input" placeholder="夜曲 - 周杰伦&#10;晴天 - 周杰伦&#10;...">${escapeHtml(state.rawText)}</textarea>
+      <div class="input-row">
+        <button class="btn-secondary" id="btn-upload">${icons.upload} 上传TXT文件</button>
+        <input type="file" id="file-input" accept=".txt,.md,.csv" style="display:none" />
+        <button class="btn-primary" style="width:auto;padding:10px 22px;margin:0" id="btn-parse-txt" ${fetching ? 'disabled' : ''}>${fetching ? '解析中...' : '解析文本'}</button>
+      </div>
       ${state.status === STATUS.ERROR ? renderError() : ''}
       ${state.tasks.length > 0 ? `
         <div style="margin-top:16px;display:flex;align-items:center;justify-content:space-between">
@@ -1769,106 +916,28 @@ function renderStep2() {
 function renderStep3() {
   return `
     <div class="panel-card">
-      <div class="panel-title">${icons.login} 登录 Bilibili 账号</div>
-      ${state.user ? `
-        <div class="login-status ok" style="text-align:left">✅ 已登录：${escapeHtml(state.user.name)} (UID ${escapeHtml(state.user.mid)})　<a href="javascript:void(0)" id="btn-logout" style="color:var(--red)">退出</a></div>
-      ` : `
-        <div class="login-tabs">
-          <span class="login-tab ${state.loginTab==='qr'?'active':''}" data-lt="qr">扫码登录</span>
-          <span class="login-tab ${state.loginTab==='sms'?'active':''}" data-lt="sms">手机验证码</span>
-          <span class="login-tab ${state.loginTab==='pwd'?'active':''}" data-lt="pwd">账号密码</span>
-          <span class="login-tab ${state.loginTab==='cookie'?'active':''}" data-lt="cookie">Cookie 注入</span>
-        </div>
-        ${renderLoginBody()}
-      `}
+      <div class="panel-title">${icons.login} 登录由浏览器完成</div>
+      <p style="font-size:13px;color:var(--text-muted);margin:0 0 14px">本工具不再内置登录。请先在下方打开 B站网页，确认已登录（未登录就在那里完成登录）。之后的收藏自动化脚本会在这个已登录页面的控制台里运行，直接使用当前浏览器登录态——本工具不接触账号密码、也不保存 Cookie。</p>
+      <div class="input-row" style="flex-wrap:wrap">
+        <button class="btn-secondary" id="btn-open-bili" style="width:auto;padding:10px 22px;margin:0">${icons.externalLink} 打开 B站网页并登录 ↗</button>
+      </div>
+      <label class="field-label" style="margin-top:18px">选择目标收藏夹（脚本运行时自动匹配，找不到时让你确认）</label>
+      <input class="text-input" id="folder-pref" placeholder="填收藏夹名称，如「1」或「默认收藏夹」；留空则自动选内容最少的收藏夹" value="${escapeHtml(state.folderPref || '')}" />
+      <div style="margin-top:14px"><button class="btn-primary" id="btn-next4" style="width:auto;padding:10px 22px;margin:0">已登录，下一步 →</button></div>
+      <div class="hint-box" style="margin-top:14px">流程：① 在 B站网页登录 → ② 这里填目标收藏夹名称（或留空自动选最空的）→ ③ 下一步复制脚本 → ④ 粘贴到 B站页面控制台回车。脚本会自己读取账号和收藏夹列表并按你的选择执行。</div>
     </div>
-    ${state.user ? renderFolderPicker() : ''}
-    ${state.user && state.folderId ? `
-      <div class="input-row" style="justify-content:space-between">
-        <button class="btn-secondary" id="btn-back2">← 上一步</button>
-        <button class="btn-primary" style="width:auto;padding:10px 22px;margin:0" id="btn-next4">下一步：开始执行 →</button>
-      </div>` : ''}
   `;
-}
-
-function renderLoginBody() {
-  const L = state.loginTab;
-  if (L === 'qr') {
-    return `
-      <div style="text-align:center">
-        <div class="qr-frame" id="qr-frame">
-          ${state.login.qrUrl ? `<img src="${escapeHtml(qrImageSrc(state.login.qrUrl))}" alt="QR"/>` : '<span style="color:#666;font-size:13px">点击下方按钮获取二维码</span>'}
-          ${state.login.qrStatus === 'expired' ? '<div class="qr-overlay">二维码已过期<br/>请点击刷新</div>' : ''}
-          ${state.login.qrStatus === 'scanned' ? '<div class="qr-overlay">已扫码 ✅<br/>请在手机上点击确认登录</div>' : ''}
-        </div>
-        <div class="login-status ${state.login.qrStatus==='ok'?'ok':(state.login.qrStatus==='err'?'err':'')}">${escapeHtml(state.login.note || '使用哔哩哔哩App扫码 · 确认后点下方按钮检查登录状态')}</div>
-        <div style="margin-top:10px;display:flex;gap:8px;justify-content:center;flex-wrap:wrap">
-          <button class="btn-secondary" id="btn-qr-refresh">${icons.refresh} 获取/刷新二维码</button>
-          <button class="btn-secondary" id="btn-check-login">我已确认，检查登录</button>
-        </div>
-        <div class="hint-box">⚠️ 说明：出于浏览器安全限制，若本页不在 *.bilibili.com 域下运行，扫码接口下发的登录 Cookie 可能无法写入浏览器。此时请改用「Cookie 注入」方式，或将本页部署到 bilibili.com 子域名。</div>
-      </div>`;
-  }
-  if (L === 'sms') {
-    return `
-      <label class="field-label">手机号</label>
-      <input class="text-input" id="sms-tel" placeholder="11位手机号" />
-      <div class="input-row">
-        <input class="text-input" id="sms-code" placeholder="短信验证码" style="flex:1" />
-        <button class="btn-secondary" id="btn-sms-send">发送验证码</button>
-      </div>
-      <div style="margin-top:10px"><button class="btn-primary" style="width:auto;padding:10px 22px;margin:0" id="btn-sms-login">验证并登录</button></div>
-      <div class="login-status ${state.login.noteOk ? 'ok' : (state.login.noteErr ? 'err' : '')}">${escapeHtml(state.login.note || '')}</div>
-      <div class="hint-box">B 站短信通道带极验风控，纯前端可能被拦截；若发送失败会自动打开官方登录页兜底（登录成功后回本页点「检查登录」即可同步状态）。</div>`;
-  }
-  if (L === 'pwd') {
-    return `
-      <label class="field-label">账号 (邮箱/手机号/用户ID)</label>
-      <input class="text-input" id="pwd-user" autocomplete="username" />
-      <label class="field-label" style="margin-top:10px">密码</label>
-      <input class="text-input" id="pwd-pass" type="password" autocomplete="current-password" />
-      <div style="margin-top:12px"><button class="btn-primary" style="width:auto;padding:10px 22px;margin:0" id="btn-pwd-login">登录</button></div>
-      <div class="login-status ${state.login.noteOk ? 'ok' : (state.login.noteErr ? 'err' : '')}">${escapeHtml(state.login.note || '')}</div>
-      <div class="hint-box">当前 Web 端账密登录强制极验(gee)人机验证且密码需 RSA 加密，纯前端难以稳定通过。若返回极验/风控错误将自动跳转官方登录页完成登录，再回本页点「检查登录」同步状态。</div>`;
-  }
-  // cookie
-  return `
-    <label class="field-label">粘贴 SESSDATA 值（推荐），或完整 Cookie 串</label>
-    <textarea class="text-input cookie-ta" id="ck-input" placeholder="SESSDATA=xxx; bili_jct=yyy; DedeUserID=zzz&#10;（或直接只粘贴 SESSDATA 的值）"></textarea>
-    <div style="margin-top:10px;display:flex;gap:8px;flex-wrap:wrap">
-      <button class="btn-primary" style="width:auto;padding:10px 22px;margin:0" id="btn-ck-save">保存并验证</button>
-      <a class="btn-secondary" style="text-decoration:none" href="https://www.bilibili.com" target="_blank">${icons.externalLink} 去B站获取Cookie</a>
-    </div>
-    <div class="login-status ${state.login.noteOk ? 'ok' : (state.login.noteErr ? 'err' : '')}">${escapeHtml(state.login.note || '')}</div>
-    <div class="hint-box">获取方法：在<b>已登录</b>的 B 站页面按 F12 → Network(网络) → 刷新 → 任意请求的 Request Headers 中复制 Cookie 里的 <code>SESSDATA</code>（连同 bili_jct、DedeUserID 一起粘贴最稳妥）。凭证仅保存在本机 localStorage。</div>`;
-}
-
-function renderFolderPicker() {
-  return `
-    <div class="panel-card">
-      <div class="panel-title">${icons.folder} 选择目标收藏夹
-        <button class="btn-secondary" style="padding:4px 12px;font-size:12px;margin-left:auto" id="btn-load-folders">${icons.refresh} ${state.folders.length ? '刷新' : '加载'}收藏夹</button>
-      </div>
-      ${state.foldersLoading ? '<p style="color:var(--text-muted);font-size:13px">加载中...</p>' : ''}
-      ${state.folderErr ? `<div class="alert-error">${icons.alertTriangle}<span>${escapeHtml(state.folderErr)}</span></div>` : ''}
-      ${state.folders.length ? state.folders.map(fd => `
-        <div class="folder-item ${String(state.folderId) === String(fd.id) ? 'selected' : ''}" data-fid="${fd.id}">
-          <input type="radio" name="folder" ${String(state.folderId) === String(fd.id) ? 'checked' : ''} data-fid="${fd.id}" />
-          <span>${escapeHtml(fd.title)}</span>
-          <span class="folder-count">${fd.media_count} 个内容 · ID:${fd.id}</span>
-        </div>`).join('') : ''}
-    </div>`;
 }
 
 // ---------- Step 4: 执行 ----------
 function renderStep4() {
-  const running = state.status === STATUS.RUNNING;
-  const pct = state.progress.total ? Math.round(state.progress.done / state.progress.total * 100) : 0;
+  const taskCount = state.tasks.filter(t => t.enabled !== false && t.term.trim()).length;
   return `
     <div class="panel-card">
-      <div class="panel-title">${icons.play} 一键执行
-        <span style="margin-left:auto;font-size:12px;color:var(--text-muted)">间隔 ${state.interval/1000}s · 目标收藏夹 ID:${escapeHtml(String(state.folderId))} · 共 ${state.tasks.filter(t=>t.enabled!==false).length} 项</span>
+      <div class="panel-title">${icons.play} 生成自动化脚本
+        <span style="margin-left:auto;font-size:12px;color:var(--text-muted)">共 ${taskCount} 项 · 脚本在已登录的 B站页面运行</span>
       </div>
+      <p style="font-size:13px;color:var(--text-muted);margin:0 0 14px">请复制下方脚本，在 B站网页按 F12 → Console 粘贴回车。脚本会自己读取登录状态、列出收藏夹、按你的偏好选定目标（只需确认一次），然后自动搜索并收藏全部歌曲。</p>
       <div class="interval-control" style="display:inline-flex;margin-bottom:12px">
         ${icons.settings}<span>请求间隔:</span>
         <select id="interval-select">
@@ -1879,20 +948,12 @@ function renderStep4() {
         </select>
       </div>
       <div style="display:flex;gap:10px;margin-bottom:14px;flex-wrap:wrap">
-        ${running
-          ? '<button class="btn-primary" style="width:auto;padding:10px 22px;margin:0;background:var(--red)" id="btn-cancel">■ 停止</button>'
-          : '<button class="btn-primary" style="width:auto;padding:10px 22px;margin:0" id="btn-run">▶ 开始一键收藏</button>'}
+        <button class="btn-primary" style="width:auto;padding:10px 22px;margin:0" id="btn-copy">${icons.copy} 复制自动化脚本</button>
         <button class="btn-secondary" id="btn-back3">← 上一步</button>
-        <button class="btn-secondary" id="btn-toggle-script">${icons.terminal} 备用控制台脚本</button>
-      </div>
-      <div class="progress-outer"><div class="progress-inner" style="width:${pct}%"></div></div>
-      <div class="stat-row">
-        <span>进度 <b>${state.progress.done}/${state.progress.total}</b></span>
-        ${state.stats ? `<span>成功 <b style="color:var(--green)">${state.stats.done}</b></span><span>已存在 <b>${state.stats.exists + state.stats.skip}</b></span><span>被筛掉 <b style="color:var(--yellow)">${state.stats.filtered}</b></span><span>未找到 <b>${state.stats.notfound}</b></span><span>失败 <b style="color:var(--red)">${state.stats.fail}</b></span>` : ''}
       </div>
       <div class="run-log" id="run-log" style="margin-top:14px">${renderLogLines()}</div>
     </div>
-    ${state.showScript ? renderScriptPanel() : ''}
+    ${renderScriptPanel()}
   `;
 }
 
@@ -1917,7 +978,7 @@ function currentFilters() {
 }
 
 function renderScriptPanel() {
-  const script = generateBilibiliScript(state.tasks, { interval: state.interval, filters: currentFilters(), dedupe: state.dedupe });
+  const script = generateBilibiliScript(state.tasks, { interval: state.interval, filters: currentFilters(), dedupe: state.dedupe, folderPref: state.folderPref });
   return `
     <div class="script-box">
       <div class="script-box-header">
@@ -1929,11 +990,11 @@ function renderScriptPanel() {
         <button class="btn-copy" id="btn-copy">${icons.copy} 复制代码</button>
       </div>
       <div class="steps-box">
-        <div class="steps-title">${icons.externalLink} 何时使用？</div>
+        <div class="steps-title">${icons.externalLink} 使用方法</div>
         <ol class="steps-list">
-          <li><span class="step-num">1</span> 内置模式受浏览器 CORS/风控限制、或私密歌单读取失败时使用。</li>
-          <li><span class="step-num">2</span> 复制上方代码，打开 <a href="https://www.bilibili.com" target="_blank">Bilibili</a> 并登录。</li>
-          <li><span class="step-num">3</span> 按 <kbd>F12</kbd> 打开控制台，粘贴回车运行（任务与筛选条件已内嵌）。</li>
+          <li><span class="step-num">1</span> 在已登录的 B站网页按 <kbd>F12</kbd> 打开控制台（Console）。</li>
+          <li><span class="step-num">2</span> 若当前未登录，先在那个页面完成登录，再回到控制台。</li>
+          <li><span class="step-num">3</span> 粘贴上方代码回车运行，脚本自动读取登录用户、列出收藏夹供选择并开始收藏。</li>
         </ol>
       </div>
     </div>`;
@@ -1946,7 +1007,6 @@ function renderError() {
 // ============================================================
 // Events & Actions
 // ============================================================
-let qrTimer = null;
 
 function bindEvents() {
   // step chips navigation (only backwards to completed steps)
@@ -1955,14 +1015,17 @@ function bindEvents() {
     chip.onclick = () => { if (idx + 1 < state.step && state.tasks.length) { state.step = idx + 1; render(); } };
   });
 
-  // Step 1
-  document.querySelectorAll('[data-mode]').forEach(el => el.onclick = () => { state.mode = el.dataset.mode; state.status = STATUS.IDLE; render(); });
+  // Step 1 — 只保留 TXT 导入；歌单链接只用于跳转 GoMusic
   const urlIn = $('#url-input');
-  if (urlIn) {
-    urlIn.oninput = e => state.urlInput = e.target.value;
-    urlIn.onkeydown = e => { if (e.key === 'Enter') doFetchUrl(); };
-  }
-  const bf = $('#btn-fetch'); if (bf) bf.onclick = doFetchUrl;
+  if (urlIn) urlIn.oninput = e => state.urlInput = e.target.value;
+  const bg = $('#btn-open-gomusic'); if (bg) bg.onclick = () => {
+    const url = urlIn && /^https?:\/\//i.test(urlIn.value.trim()) ? urlIn.value.trim() : 'https://music.163.com/';
+    window.open('https://music.unmeta.cn/', '_blank', 'noopener');
+    const hint = $('#gomusic-hint');
+    if (hint) hint.textContent = '已打开 GoMusic。请在那个页面粘贴歌单链接 →「获取歌单」→「下载 TXT」，再回到本页把文本粘到下方。歌单链接：' + url;
+  };
+  const ob = $('#btn-open-bili'); if (ob) ob.onclick = () => window.open('https://www.bilibili.com/', '_blank', 'noopener');
+  const fpref = $('#folder-pref'); if (fpref) fpref.oninput = e => { state.folderPref = e.target.value; };
   const txtIn = $('#txt-input'); if (txtIn) txtIn.oninput = e => state.rawText = e.target.value;
   const bu = $('#btn-upload'); if (bu) bu.onclick = () => $('#file-input').click();
   const fi = $('#file-input'); if (fi) fi.onchange = handleFileUpload;
@@ -1986,57 +1049,19 @@ function bindEvents() {
   });
   document.querySelectorAll('.btn-remove').forEach(el => el.onclick = e => { state.tasks.splice(+e.currentTarget.dataset.i, 1); render(); });
   const bb1 = $('#btn-back1'); if (bb1) bb1.onclick = () => { state.step = 1; render(); };
-  const bn3 = $('#btn-next3'); if (bn3) bn3.onclick = async () => {
-    state.step = 3; render();
-    if (state.user) loadFolders();
-    if (!state.user && state.loginTab === 'qr' && !state.login.qrUrl) doQrRefresh();
-  };
+  const bn3 = $('#btn-next3'); if (bn3) bn3.onclick = () => { state.step = 3; render(); };
 
-  // Step 3 login tabs
-  document.querySelectorAll('[data-lt]').forEach(el => el.onclick = () => {
-    state.loginTab = el.dataset.lt; state.login.note = ''; state.login.noteOk = state.login.noteErr = false;
-    stopQrPolling(); render();
-    if (state.loginTab === 'qr' && !state.login.qrUrl) doQrRefresh();
-  });
-  const bqr = $('#btn-qr-refresh'); if (bqr) bqr.onclick = doQrRefresh;
-  const bcl = $('#btn-check-login'); if (bcl) bcl.onclick = doCheckLogin;
-  const bsms = $('#btn-sms-send'); if (bsms) bsms.onclick = doSmsSend;
-  const bmsms = $('#btn-sms-login'); if (bmsms) bmsms.onclick = doSmsLogin;
-  const bpwd = $('#btn-pwd-login'); if (bpwd) bpwd.onclick = doPwdLogin;
-  const bck = $('#btn-ck-save'); if (bck) bck.onclick = doCookieSave;
-  const blo = $('#btn-logout'); if (blo) blo.onclick = doLogout;
-  const blf = $('#btn-load-folders'); if (blf) blf.onclick = loadFolders;
-  document.querySelectorAll('.folder-item').forEach(el => el.onclick = () => { state.folderId = el.dataset.fid; render(); });
+  // Step 3 不再读取登录态；脚本在 B站页面运行时自行判断
+  const n4 = $('#btn-next4'); if (n4) n4.onclick = () => { state.step = 4; render(); };
   const bb2 = $('#btn-back2'); if (bb2) bb2.onclick = () => { state.step = 2; render(); };
-  const bn4 = $('#btn-next4'); if (bn4) bn4.onclick = () => { state.step = 4; render(); };
 
   // Step 4
   const iv = $('#interval-select'); if (iv) iv.onchange = e => { state.interval = parseInt(e.target.value); render(); };
-  const brun = $('#btn-run'); if (brun) brun.onclick = startRun;
-  const bcancel = $('#btn-cancel'); if (bcancel) bcancel.onclick = () => { state.cancelled = true; };
-  const bb3 = $('#btn-back3'); if (bb3) bb3.onclick = () => { if (state.status !== STATUS.RUNNING) { state.step = 3; render(); } };
-  const bts = $('#btn-toggle-script'); if (bts) bts.onclick = () => { state.showScript = !state.showScript; render(); };
-  const bcp = $('#btn-copy'); if (bcp) bcp.onclick = copyScript;
+  const bb3 = $('#btn-back3'); if (bb3) bb3.onclick = () => { state.step = 3; render(); };
+  document.querySelectorAll('#btn-copy').forEach(bcp => bcp.onclick = copyScript);
 }
 
 // ---------- Step 1 actions ----------
-async function doFetchUrl() {
-  const input = ($('#url-input') ? $('#url-input').value : state.urlInput).trim();
-  if (!input) { state.errorMsg = '请先粘贴歌单链接'; state.status = STATUS.ERROR; render(); return; }
-  state.urlInput = input;
-  state.status = STATUS.FETCHING; state.errorMsg = ''; render();
-  try {
-    const pl = await fetchPlaylistFromAnyUrl(input);
-    state.sourceName = (pl.platform ? pl.platform + ' · ' : '') + (pl.name || (pl.sourceType === 'favfolder' ? '收藏夹' + pl.id : '歌单' + pl.id));
-    state.tasks = pl.items.map(it => ({ term: it.title, author: it.author, exact: (it.bvid ? { bvid: it.bvid, aid: it.aid } : null), enabled: true }));
-    state.status = STATUS.SUCCESS;
-  } catch (e) {
-    state.status = STATUS.ERROR;
-    state.errorMsg = '识别失败：' + e.message;
-  }
-  render();
-}
-
 function doParseTxt() {
   const text = ($('#txt-input') ? $('#txt-input').value : state.rawText).trim();
   if (!text) { state.errorMsg = '请输入或上传歌单文本'; state.status = STATUS.ERROR; render(); return; }
@@ -2065,187 +1090,8 @@ function handleFileUpload(e) {
   reader.readAsText(file);
 }
 
-// ---------- Step 3 login actions ----------
-async function doQrRefresh() {
-  try {
-    stopQrPolling();
-    const t = await qrNewTicket();
-    state.login.qrUrl = t.url; state.login.qrcode_key = t.qrcode_key;
-    state.login.qrStatus = ''; state.login.note = '二维码已生成，请用哔哩哔哩App扫码（约180秒有效）';
-    state.login.noteOk = false; state.login.noteErr = false;
-    render();
-    startQrPolling();
-  } catch (e) {
-    state.login.qrStatus = 'err'; state.login.note = '获取二维码失败：' + e.message; state.login.noteErr = true;
-    render();
-  }
-}
-
-function startQrPolling() {
-  stopQrPolling();
-  qrTimer = setInterval(async () => {
-    if (!state.login.qrcode_key) return;
-    try {
-      const r = await qrPoll(state.login.qrcode_key);
-      if (r.code === 0) { // 确认成功
-        stopQrPolling();
-        state.login.qrStatus = 'ok'; state.login.note = '✅ 手机已确认！正在同步登录状态...';
-        const ok = await doCheckLogin(true);
-        if (!ok) { state.login.note = '已确认但无法读取登录态：本页不在 bilibili.com 域下时 Cookie 无法写入，请改用「Cookie 注入」。'; state.login.noteErr = true; render(); }
-      } else if (r.code === 86038) {
-        stopQrPolling();
-        state.login.qrStatus = 'expired'; state.login.note = '二维码已过期，请点击刷新';
-        render();
-      } else if (r.code === 86039) {
-        if (state.login.qrStatus !== 'scanned') { state.login.qrStatus = 'scanned'; state.login.note = '已扫码，请在手机上点击确认'; render(); }
-      } else if (r.code === 86090) {
-        state.login.qrStatus = 'scanned'; // 重复扫码
-      } else {
-        state.login.qrStatus = 'err'; state.login.note = '轮询异常 code=' + r.code + ': ' + (r.message || '');
-      }
-    } catch (e) { /* 网络抖动忽略，下次继续 */ }
-  }, 2500);
-}
-
-function stopQrPolling() { if (qrTimer) { clearInterval(qrTimer); qrTimer = null; } }
-
-async function doCheckLogin(silentFail) {
-  try {
-    restoreCookie();
-    const ok = await checkLogin();
-    if (ok) {
-      saveCookie({ sessdata: biGetCookie('SESSDATA'), jct: biGetCookie('bili_jct'), uid: state.user.mid, name: state.user.name });
-      state.login.note = '✅ 已登录：' + state.user.name; state.login.noteOk = true;
-      addLog('登录成功：' + state.user.name + ' (UID ' + state.user.mid + ')', 'ok');
-      render(); loadFolders();
-    } else if (!silentFail) {
-      state.login.note = '尚未检测到登录状态。若已在官方页/App完成登录，请用「Cookie 注入」同步凭证。';
-      state.login.noteErr = true; render();
-    }
-    return ok;
-  } catch (e) {
-    if (!silentFail) { state.login.note = '检查登录失败：' + e.message; state.login.noteErr = true; render(); }
-    return false;
-  }
-}
-
-async function doSmsSend() {
-  const tel = ($('#sms-tel') ? $('#sms-tel').value : '').trim();
-  if (!/^1\d{10}$/.test(tel)) { smsNote('请输入正确的11位大陆手机号', true); return; }
-  try {
-    const d = await smsSend('', tel);
-    state.login.smsToken = d.token || ''; state.login.smsCID = d.cid || '86'; state.login.smsRefresh = d.refresh_token || '';
-    smsNote(d.url ? '需要先通过人机验证，已打开验证页，完成后再次点击发送' : '验证码已发送至 ' + tel.slice(0, 3) + '****' + tel.slice(-4));
-    if (d.url) window.open(d.url, '_blank');
-  } catch (e) {
-    smsNote('发送失败：' + e.message + '（风控拦截时可先在B站官方页用短信登录，再回本页用 Cookie 注入）', true);
-    window.open('https://account.bilibili.com/h5/mobile-login', '_blank');
-  }
-}
-
-async function doSmsLogin() {
-  const code = ($('#sms-code') ? $('#sms-code').value : '').trim();
-  const tel = ($('#sms-tel') ? $('#sms-tel').value : '').trim();
-  if (!code) { smsNote('请输入短信验证码', true); return; }
-  try {
-    await smsConfirm({ code: code, cid: state.login.smsCID || '86', tel: tel, token: state.login.smsToken, refresh_token: state.login.smsRefresh });
-    smsNote('✅ 短信登录接口成功，正在同步状态...');
-    await doCheckLogin();
-  } catch (e) { smsNote('登录失败：' + e.message, true); }
-}
-
-function smsNote(msg, isErr) {
-  state.login.note = msg; state.login.noteOk = !isErr; state.login.noteErr = !!isErr;
-  const el = $('.login-status'); if (el) { el.textContent = msg; el.className = 'login-status ' + (isErr ? 'err' : 'ok'); }
-}
-
-async function doPwdLogin() {
-  const u = ($('#pwd-user') ? $('#pwd-user').value : '').trim();
-  const p = ($('#pwd-pass') ? $('#pwd-pass').value : '');
-  if (!u || !p) { smsNote('请输入账号和密码', true); return; }
-  try {
-    const r = await pwdLogin(u, p, null);
-    if (r.code === 0) { smsNote('✅ 账密登录接口成功，正在同步状态...'); await doCheckLogin(); }
-    else if (r.data && r.data.url) { smsNote('需要人机验证，已打开官方验证页；完成后点「检查登录」或用 Cookie 注入'); window.open(r.data.url, '_blank'); }
-    else { smsNote('登录失败(' + r.code + ')：' + (r.message || '被风控/极验拦截') + ' — Web端账密登录需过极验，建议改用扫码或Cookie方式', true); }
-  } catch (e) { smsNote('登录异常：' + e.message, true); }
-}
-
-async function doCookieSave() {
-  const raw = ($('#ck-input') ? $('#ck-input').value : '').trim();
-  if (!raw) { smsNote('请粘贴 Cookie 内容', true); return; }
-  let sessdata = '', jct = '', uid = '';
-  const mS = raw.match(/SESSDATA=([^;\s]+)/), mJ = raw.match(/bili_jct=([^;\s]+)/), mU = raw.match(/DedeUserID=(\d+)/);
-  if (mS) sessdata = mS[1]; else if (/^[A-Za-z0-9*_%\-\.]+$/.test(raw)) sessdata = raw; // 直接粘贴值
-  if (mJ) jct = mJ[1];
-  if (mU) uid = mU[1];
-  if (!sessdata) { smsNote('未找到 SESSDATA，请检查粘贴内容', true); return; }
-  document.cookie = 'SESSDATA=' + encodeURIComponent(sessdata) + '; path=/; domain=.bilibili.com; secure; samesite=lax';
-  if (jct) document.cookie = 'bili_jct=' + encodeURIComponent(jct) + '; path=/; domain=.bilibili.com; secure; samesite=lax';
-  if (uid) document.cookie = 'DedeUserID=' + encodeURIComponent(uid) + '; path=/; domain=.bilibili.com; secure; samesite=lax';
-  try {
-    const ok = await checkLogin();
-    if (ok) {
-      saveCookie({ sessdata: sessdata, jct: biGetCookie('bili_jct') || jct, uid: state.user.mid, name: state.user.name });
-      smsNote('✅ Cookie 有效，已登录：' + state.user.name);
-      addLog('Cookie 登录成功：' + state.user.name, 'ok');
-      render(); loadFolders();
-    } else { smsNote('该 Cookie 未处于登录状态或已失效', true); }
-  } catch (e) { smsNote('验证失败：' + e.message, true); }
-}
-
-function doLogout() {
-  localStorage.removeItem('bp_cookie');
-  ['SESSDATA', 'bili_jct', 'DedeUserID'].forEach(k => { document.cookie = k + '=; path=/; domain=.bilibili.com; expires=Thu, 01 Jan 1970 00:00:00 GMT'; document.cookie = k + '=; path=/; expires=Thu, 01 Jan 1970 00:00:00 GMT'; });
-  state.user = null; state.folders = []; state.folderId = '';
-  BI_KEYS = null;
-  render();
-}
-
-async function loadFolders() {
-  if (!state.user) return;
-  state.foldersLoading = true; state.folderErr = ''; render();
-  try {
-    state.folders = await fetchFolders(state.user.mid);
-    if (!state.folders.length) state.folderErr = '没有创建任何收藏夹，请先在 B 站创建一个';
-  } catch (e) {
-    state.folderErr = '加载收藏夹失败：' + e.message;
-  }
-  state.foldersLoading = false;
-  render();
-}
-
-// ---------- Step 4 run ----------
-async function startRun() {
-  if (!state.user) { alert('请先完成登录'); return; }
-  if (!state.folderId) { alert('请选择目标收藏夹'); return; }
-  const enabled = state.tasks.filter(t => t.enabled !== false && t.term.trim());
-  if (!enabled.length) { alert('没有可执行的任务'); return; }
-  state.status = STATUS.RUNNING; state.cancelled = false;
-  state.progress = { done: 0, total: enabled.length }; state.stats = null;
-  state.logs = [];
-  render();
-  addLog('开始一键收藏：' + enabled.length + ' 项 → 收藏夹ID ' + state.folderId + (state.filtersEnabled ? '（筛选已启用）' : '（筛选关闭）'));
-  const cfg = {
-    filters: currentFilters(), filtersEnabled: state.filtersEnabled,
-    folderId: state.folderId, interval: state.interval, dedupe: state.dedupe,
-  };
-  try {
-    await biEnsureKeys();
-  } catch (e) { addLog('WBI 密钥初始化失败：' + e.message, 'err'); }
-  const stats = await executeTasks(
-    state.tasks, cfg,
-    (msg, type) => addLog(msg, type === 'ok' ? 'ok' : type === 'err' ? 'err' : type === 'debug' ? 'info' : type || 'info'),
-    (done, total) => { state.progress = { done: done, total: total }; const bar = $('.progress-inner'); const sr = $('.stat-row'); if (bar) bar.style.width = Math.round(done / total * 100) + '%'; if (sr) { const b = sr.querySelector('b'); if (b) b.textContent = done + '/' + total; } },
-    () => state.cancelled
-  );
-  state.stats = stats;
-  state.status = STATUS.DONE;
-  render();
-}
-
 function copyScript() {
-  const script = generateBilibiliScript(state.tasks, { interval: state.interval, filters: currentFilters(), dedupe: state.dedupe });
+  const script = generateBilibiliScript(state.tasks, { interval: state.interval, filters: currentFilters(), dedupe: state.dedupe, folderPref: state.folderPref });
   navigator.clipboard.writeText(script).then(() => {
     const btn = $('#btn-copy');
     if (btn) { btn.innerHTML = icons.check + ' 已复制!'; btn.classList.add('copied'); setTimeout(() => { btn.innerHTML = icons.copy + ' 复制代码'; btn.classList.remove('copied'); }, 2000); }
@@ -2260,9 +1106,7 @@ function copyScript() {
 // ============================================================
 document.addEventListener('DOMContentLoaded', () => {
   appEl = $('#app');
-  restoreCookie();
   render();
-  checkLogin().then(ok => { if (ok) { saveCookie({ sessdata: biGetCookie('SESSDATA'), jct: biGetCookie('bili_jct'), uid: state.user.mid, name: state.user.name }); render(); if (state.step === 3) loadFolders(); } });
 });
 
 </script>

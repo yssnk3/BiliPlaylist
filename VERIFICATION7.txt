@@ -1,0 +1,66 @@
+BiliPlaylist — 第七轮：直接参考 GoMusic 原项目，桥接接口与 CORS 验证
+日期: 2026年11月29日
+动作: clone Bistutu/GoMusic 到 D:/down/t/GoMusic-src 并读源码；升级 bridge.mjs
+commit: 1b2295179308dc647294a6896d8bc297a9998b8e (2026-11-21)
+==================================================
+一、原项目结论（Observed，来自源码）
+==================================================
+1. 项目结构: Go 后端 (Gin) + Vue 3 前端 + Dockerfile/compose.yaml。不是纯前端项目。
+2. handler/router.go:31-33:
+   只有配置 GOMUSIC_ALLOWED_ORIGINS 才启用 cors 中间件；线上未配置 →
+   浏览器带 Origin 的请求被拒（实测 Origin: null → HTTP 403）。
+3. internal/config/config.go:73-80:
+   白名单只收完整 http(s)://host，拒绝通配符、路径、凭据。
+   等价于「要让 file:// 页面直连，必须自己部署后端并配白名单」。
+4. DEPLOYMENT.md:23-35: 轻量方案是 cd static && npm ci && npm run build; go run .
+   默认监听 127.0.0.1:8081，无 MySQL/Redis 也能跑。
+5. 本机 go/docker 未安装（go: command not found；docker: command not found），
+   无法直接自托管 GoMusic；Node v24.16.0 可用。
+6. 原项目 CORS 设计解释了我们之前所有观察：浏览器直连 music.unmeta.cn
+   403，curl/Node 无 Origin 200。自托管是唯一「不用中转」的路线，但要装 Go。
+
+==================================================
+二、本轮改动
+==================================================
+bridge.mjs 升级（接口对齐原项目，CORS 面向 file://）:
+  - 新增别名 /api/v1/songlists 和 /songlist（与原项目路由一致），
+    原 /api/songlist 保留兼容。
+  - /health 增加 /healthz 别名。
+  - 保留 Access-Control-Allow-Origin: *，file:// 页面可直接 POST。
+  - 用 curl 无 Origin 转发到线上 GoMusic API（本机 Node fetch 不稳定）。
+  - 请求体上限 64KB；临时请求文件加随机后缀避免并发冲突。
+  - 原样透传上游 JSON，字段与原项目一致。
+BiliPlaylist.html 不动：仍连 8787，接口 /api/songlist 保持不变。
+
+==================================================
+三、验证（executed）
+==================================================
+1. node --check bridge.mjs → SYNTAX_OK
+2. 在空闲端口 8790 启动新版 bridge：
+   GET /health → {"ok":true,"status":"ok","service":"BiliPlaylist bridge"}
+   POST /api/v1/songlists (带 Origin: null) → HTTP 200
+   code=1 | name=ovalnob喜欢的音乐 | songs=160 | tracks=160
+   first track: {"id":"2082284006","title":"Snooze (Acoustic)","artists":["SZA","Justin Bieber"]}
+   data keys: name, source, songs, songs_count, total_count, tracks, complete, warnings
+   → 与原项目 docs/API.md 的响应契约一致
+3. 实测线上 Origin 行为再确认：
+   无 Origin → HTTP 200
+   Origin: null → HTTP 403
+   Origin: https://music.unmeta.cn → HTTP 200
+4. 结束本轮测试进程（8790），未触碰用户已有进程（8787/8788 仍在运行）。
+5. GoMusic 源码克隆保持干净（无未跟踪文件）。
+
+==================================================
+四、结论
+==================================================
+对「直接参考原项目」的回答：
+- 原项目自己就要求一个服务端进程；浏览器纯前端直连只在自托管+配置
+  GOMUSIC_ALLOWED_ORIGINS 时成立，而且白名单不接受 null，file:// 仍不行。
+- 本机无 Go/Docker，所以最省事的是继续用我们的 Node 桥接；已把它的接口
+  升级成原项目的 /api/v1/songlists 形式，后续换自托管 GoMusic 只需改地址。
+- 用户侧体验不变：启动 node bridge.mjs → 页面贴链接自动读取。要免开窗口，
+  仍需把桥接做成开机自启的后台服务（下一步可做，尚未执行）。
+
+NOT RUN:
+- 自托管 GoMusic（需装 Go 1.27 或 Docker）。
+- 把桥接注册为 Windows 开机自启服务（需用户确认后执行）。

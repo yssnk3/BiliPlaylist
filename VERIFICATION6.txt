@@ -1,0 +1,72 @@
+BiliPlaylist — 第六轮：本地桥接实现工具自动读取歌单
+日期: 2026年11月29日
+产物: bridge.mjs（新增）、BiliPlaylist.html（桥接接入）
+当前文件: BiliPlaylist.html  sha256 见实际文件
+
+==================================================
+一、问题
+==================================================
+用户问："不能实现工具自动读取吗"
+背景：
+  - 网易云 API 无 CORS 头、不支持 JSONP → file:// 页面无法直读
+  - GoMusic (music.unmeta.cn) API 能一次返回 160 首完整数据，但拒绝任何带
+    Origin 头的请求（Origin: null → 403，Origin: https://... → 403）
+  - 四个公共 CORS 代理均已失效
+
+==================================================
+二、方案：本地桥接服务 bridge.mjs
+==================================================
+原理：
+  file:// 页面 → http://127.0.0.1:8787/api/songlist（带 Origin: null）
+  → 桥接服务返回 Access-Control-Allow-Origin: *（浏览器放行）
+  → 桥接服务用 curl（无 Origin 头）POST GoMusic API → 200 拿到数据
+  → 原样回给页面
+
+为什么用 curl 而不是 Node fetch：
+  实测本机 Node 原生 fetch 连 music.unmeta.cn 报 "fetch failed"（网络环境问题），
+  curl 一直稳定可用。桥接服务用 execFile('curl') 无 shell 注入风险。
+
+用法:
+  node bridge.mjs          # 默认 8787
+  node bridge.mjs 9000     # 自定义端口
+  保持运行，工具页面自动识别歌单就会走它。
+
+==================================================
+三、工具页面改动（BiliPlaylist.html）
+==================================================
+新增 BRIDGE_BASE = 'http://127.0.0.1:8787' 与 fetchViaBridge(urlStr)：
+  - POST /api/songlist {url}
+  - 解析 j.code===1 && j.data.tracks[] → items[{title, author}]
+  - 返回 sourceType='go-music', platform='歌单桥接'
+fetchPlaylistFromAnyUrl：
+  - B站链接仍走原有逻辑
+  - 其他平台在 file:// 下优先走桥接；桥接解析失败如实报错；
+    桥接未启动（连接错误）则回退原生 fetcher（QQ音乐还有 JSONP 兜底）
+
+==================================================
+四、端到端验证（executed）
+==================================================
+1) 桥接服务实测（curl with Origin: null）：
+   HTTP/1.1 200 OK
+   Access-Control-Allow-Origin: *
+   code:1 | total:160 | tracks:160
+   first: Snooze (Acoustic) - SZA / Justin Bieber
+
+2) 真实浏览器端到端（ego-browser，file:///D:/down/t/BiliPlaylist-main/BiliPlaylist.html）：
+   填入 https://music.163.com/playlist?id=7519761600 → 点击「识别歌单」
+   页面显示：「已导入 160/160 项任务（来源: 歌单桥接 · 桥接歌单）」
+   bridge.log 记录：[下午6:33:43] https://music.163.com/playlist?id=7519761600 → HTTP 200 16280B
+
+3) 语法：node --check <script 段> → SYNTAX_OK
+
+结论：工具自动读取已实现——贴链接直接出歌单，不需要 TXT 导出。
+
+==================================================
+五、运行须知
+==================================================
+- 使用自动读取前必须先启动桥接：node bridge.mjs
+- 桥接服务只监听 127.0.0.1:8787，不对外网暴露
+- 若桥接未启动，工具会回退旧路径；网易云仍会失败（file:// CORS），
+  QQ音乐走 JSONP 仍可用
+- GoMusic 支持：网易云/QQ音乐/汽水/酷狗/酷我/咪咕/千千/波点
+  → 这些平台在桥接启动后全部可自动读取（包括之前失效的酷狗/酷我）

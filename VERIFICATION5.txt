@@ -1,0 +1,59 @@
+BiliPlaylist — 第五轮：music.unmeta.cn（GoMusic）歌单导出方案
+日期: 2026年11月29日
+产物: export-playlist.mjs（新增）
+
+==================================================
+一、探测结论（Observed，真实请求）
+==================================================
+music.unmeta.cn 是开源项目 GoMusic 的前端（github.com/Bistutu/GoMusic），
+从 JS bundle（/assets/index-K79ZwCA-.js）中提取到接口：
+
+  POST https://music.unmeta.cn/api/v1/songlists
+  Content-Type: application/json
+  body: {"url":"<歌单链接>","detailed":true}
+  成功: {"code":1,"msg":"success","data":{"tracks":[{"title":..,"artists":[..]}],"total_count":160}}
+
+实测用户歌单链接 https://music.163.com/playlist?id=7519761600：
+  code=1, total_count=160, tracks=160
+  第1首: Snooze (Acoustic) - SZA / Justin Bieber   ← 完整正确
+
+==================================================
+二、CORS 行为（关键限制）
+==================================================
+  curl 无 Origin 头 POST   → HTTP 200 OK
+  curl Origin: null        → HTTP 403 Forbidden
+  curl Origin: https://... → HTTP 403 Forbidden
+  OPTIONS 预检(Origin:null)→ HTTP 403 Forbidden
+  响应头无 Access-Control-Allow-Origin
+
+结论：GoMusic API 主动拒绝任何带 Origin 的浏览器跨域请求。
+      file:// 页面和 https 部署的页面都**无法**直接调用它。
+      只有 Node.js / curl（不带 Origin）可以用。
+
+==================================================
+三、交付：export-playlist.mjs
+==================================================
+用法:
+  node export-playlist.mjs "https://music.163.com/playlist?id=7519761600" -o 我的歌单.txt
+  node export-playlist.mjs <链接> --stdout
+支持: 网易云 / QQ音乐 / 汽水 / 酷狗 / 酷我 / 咪咕 / 千千 / 波点（GoMusic 官方支持列表）
+注意: 必须从 Node/curl 运行，不能放进浏览器 fetch
+
+==================================================
+四、验证
+==================================================
+[executed] 实测导出: node export-playlist.mjs <网易云链接> -o unmeta-export-test.txt
+           → [完成] 160 首 → 文件，total_count=160 tracks=160
+[executed] 内容一致性: diff -q ovalnob歌单.txt unmeta-export-test.txt → IDENTICAL
+           （与我此前用网易云 v3 + trackIds 补捞生成的文件逐字节相同）
+[executed] 清理: 测试导出文件与探测缓存已删除
+
+==================================================
+五、对整体架构的影响
+==================================================
+1. 浏览器内 URL 导入仍然无解（网易云无 CORS/JSONP，GoMusic 拒绝带 Origin 的请求）
+   → TXT 导入是浏览器侧唯一稳定路径
+2. Node 侧现在有了一个通用歌单导出器：任何平台链接 → TXT
+   → 与 collect.mjs（后台收藏脚本）组合成完整流水线：
+     链接 → export-playlist.mjs → TXT → collect.mjs → 收藏夹
+3. 以后拿到新歌单链接，不需要再逐平台逆向接口，直接用导出器

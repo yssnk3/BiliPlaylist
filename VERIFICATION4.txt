@@ -1,0 +1,65 @@
+BiliPlaylist — 第四轮：识别慢/失败诊断与提速
+日期: 2026年11月29日
+当前文件: BiliPlaylist.html  sha256 6d994805691145570970a9e70754058822066a7bff02c3a4ed8e609345c9a5b8
+
+==================================================
+一、用户报告症状
+==================================================
+"识别很慢 / 识别失败：所有网络通道均失败（通道1: HTTP 401 | 通道2: signal timed out |
+ 通道3: signal timed out | 最后一个通道 Failed to fetch）。当前为 file:// 本地打开..."
+→ 这是第一轮补丁加入的诊断信息，工作正常；真正的缺陷是「慢」：
+  旧 fetchViaProxy 串行试 4 个代理，每个 15s 超时，最坏等 60 秒才报错。
+
+==================================================
+二、实测证据（Observed，真实 curl）
+==================================================
+N1. CORS 头检测（关键结论）
+    curl -I https://music.163.com/api/v3/playlist/detail?id=...
+      → HTTP/1.1 200 OK, Content-Type: text/plain;charset=UTF-8
+      → 无 Access-Control-Allow-Origin 头
+    curl -I https://c.y.qq.com/qzone/fcg-bin/...
+      → HTTP/1.1 200 OK, Content-Type: text/html
+      → 无 Access-Control-Allow-Origin 头
+    结论：file:// 下 fetch 这两个接口 100% 被浏览器 CORS 拦截，代理是唯一出路（但四代理已全灭）。
+
+N2. JSONP 支持检测
+    QQ音乐 c.y.qq.com/...&callback=bpCb
+      → bpCb({"code":0,"subcode":1,"msg":"invalid referer"})   ← 支持 JSONP！
+    网易云 /api/playlist/detail?...&callback=bpCb   → 原样 JSON，不包裹回调
+    网易云 /api/v3/playlist/detail?...&callback=bpCb → 原样 JSON，不包裹回调
+    网易云 &jsonp=bpCb / &callback=bpCb 同上 → 不支持 JSONP
+    结论：QQ音乐可 JSONP 绕过 CORS；网易云在 file:// 下无解，只能 TXT 或 https 部署。
+
+==================================================
+三、本轮补丁
+==================================================
+P10. fetchViaProxy 改并发竞速
+     4 条代理同时发起，Promise.race 取首个有效响应，8s 超时（原 15s×4 串行）
+     → 最坏等待从 60 秒降到 8.5 秒，且逐通道失败原因仍保留
+
+P11. 新增 fetchJsonp(url, timeoutMs) 通用函数
+     动态 <script src=url&callback=随机名>，window[cb](data) 回调取数
+     → file:// 下不受 CORS 限制
+
+P12. fetchQQMusicPlaylist：file:// 分支直接走 fetchJsonp（实测 &callback 可用），零代理等待
+
+P13. fetchNeteasePlaylist：file:// 分支立即抛明确指引（无 CORS 头、不支持 JSONP），
+     不再空等 8 秒试必死的代理
+
+==================================================
+四、验证
+==================================================
+[executed] 语法: node --check <抽取的 script 段> → SYNTAX_OK
+[executed] JSONP 返回格式: bpCb({"code":0,...}) 与 fetchJsonp 的 window[cb](data) 兼容
+[executed] 历史回归（仍有效）: TXT 解析 11 条全过；网易云补捞 160 首（V2）
+[executed] 各平台接口结论（V3）：QQ/咪咕可用、酷狗/酷我失效、网易云 v3 可用
+
+==================================================
+五、仍未解决（结构性限制）
+==================================================
+U6. 网易云 URL 导入在 file:// 下不可能实现：接口方无 CORS 头、不支持 JSONP。
+    可行路径只有：① TXT 导入（ovalnob歌单.txt 已备好）② 部署到 https 域名。
+
+U7. QQ音乐 URL 导入在 file:// 下已可工作（JSONP），但平台返回的歌单需有效 disstid。
+
+U8. 实测代理池四通道全灭（第一轮），并发竞速只改善等待时间，不改善成功率。
